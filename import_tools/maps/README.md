@@ -73,7 +73,8 @@ You almost never need to change Python for a **tiny rename**. Edit the JSON, bum
 | `source` | Exact (or whitespace-normalised) header in the **template** |
 | `target` | Name written to **Plotdaten** / expected by WebApp |
 | `required` | If `true` and column missing → listed in `missing_sources` (import still continues) |
-| `aliases` | Alternate template spellings still accepted |
+| `aliases` | Alternate template spellings still accepted. A long name (12+ characters) also matches a longer header that contains it; a shorter header never matches a longer name |
+| `exact_aliases` | Alternate spellings accepted only as the whole header (case and spaces ignored), never as part of a longer one. Used for short names such as `Total Power Input`, which must not match `Total Power Input (corrected)` |
 | `scale` | Multiply numeric values (ΔP: `0.01` = kPa→bar) |
 | `fill_if_target_missing` | Only write if `target` not already filled (used so **Backup heater** wins over **Virtual Back-up**) |
 

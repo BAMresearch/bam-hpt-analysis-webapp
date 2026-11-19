@@ -52,18 +52,30 @@ def _norm_key(name: str) -> str:
     return " ".join(str(name).split()).strip().lower()
 
 
-def _resolve_source_column(df: pd.DataFrame, source: str, aliases: Optional[list[str]]) -> Optional[str]:
-    """Match map source name (or alias) to an actual DataFrame column (whitespace-tolerant)."""
-    candidates = [source] + list(aliases or [])
+def _resolve_source_column(
+    df: pd.DataFrame,
+    source: str,
+    aliases: Optional[list[str]],
+    exact_aliases: Optional[list[str]] = None,
+) -> Optional[str]:
+    """Match map source name (or alias) to an actual DataFrame column (whitespace-tolerant).
+
+    Exact equality (case- and whitespace-insensitive) over every name wins first. Then a
+    soft match: a long map name (source or ``aliases``) contained in a longer header. A
+    shorter header never satisfies a longer map name, so ``Total Power Input`` cannot be
+    read as ``Total Power Input (corrected)``. ``exact_aliases`` never soft-match.
+    """
     by_norm = {_norm_key(c): c for c in df.columns}
-    for cand in candidates:
+    for cand in [source] + list(aliases or []) + list(exact_aliases or []):
         key = _norm_key(cand)
         if key in by_norm:
             return by_norm[key]
+    for cand in [source] + list(aliases or []):
+        key = _norm_key(cand)
         # substring soft match only for long unique markers
         if len(key) >= 12:
             for nk, original in by_norm.items():
-                if key in nk or nk in key:
+                if key in nk:
                     return original
     return None
 
@@ -283,7 +295,7 @@ def normalize_dataframe(
         source = colmap["source"]
         target = colmap["target"]
         aliases = colmap.get("aliases")
-        actual = _resolve_source_column(df, source, aliases)
+        actual = _resolve_source_column(df, source, aliases, colmap.get("exact_aliases"))
         if actual is None:
             if colmap.get("required"):
                 report["missing_sources"].append(source)

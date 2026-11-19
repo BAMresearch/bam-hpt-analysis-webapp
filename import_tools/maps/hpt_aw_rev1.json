@@ -1,11 +1,12 @@
 {
   "map_id": "hpt_aw_rev1",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "HPT AIR-TO-WATER Data Collection Template REV1 → Plotdaten / WebApp contract",
   "template_family": "AIR-TO-WATER",
   "template_revision": "REV1",
   "plotdaten_contract": "v0.1",
   "changelog": [
+    "0.5.4: Measured Heating Capacity → Heating Capacity (without corr) and Effective Heating Capacity → Heating Capacity (corrected), whole header only; the old names still work and an absent corrected column stays absent. T_H_calc is optional and left out of webapp_required_columns. A missing T_H_calc stays empty; the app does not calculate it from Q_HB. A sheet with Measured Cooling Capacity is refused: with T_out_source and T_out_sink it is water-to-water cooling, which is not imported; otherwise the sentence names Template \"Air-to-water cooling\"",
     "0.5.3: refuses the air-to-water cooling workbook (T_out_source and Cooling capacity (without corr), no T_out_sink) with a sentence naming Template Air-to-water cooling; nothing else changed",
     "0.5.2: T_in_cond, T_out_cond, T_in_evap, T_out_evap removed (not BAM columns, not in the round-robin templates); the importer no longer passes them through to Plotdaten",
     "0.5.1: volume flow is ×3600 only when the unit row says m3/s; a small value without a unit is warned, not converted",
@@ -39,7 +40,6 @@
     "Electrical power input BUH",
     "T_return_calc",
     "T_B_calc",
-    "T_H_calc",
     "Q_HB"
   ],
   "webapp_columns_not_auto_filled": [
@@ -56,6 +56,14 @@
     }
   ],
   "wrong_workbook_hints": [
+    {
+      "if_present": ["T_out_source", "T_out_sink", "Measured Cooling Capacity"],
+      "message": "This sheet is from a water-to-water cooling workbook, not a heating workbook. Water-to-water cooling is not imported. Nothing was written for this sheet."
+    },
+    {
+      "if_present": ["Measured Cooling Capacity"],
+      "message": "This sheet is from the air-to-water cooling workbook, not a heating workbook. Keep that file and choose Template \"Air-to-water cooling\". Nothing was written for this sheet."
+    },
     {
       "if_present": ["T_out_source", "Cooling capacity (without corr)"],
       "if_absent": ["T_out_sink"],
@@ -231,6 +239,7 @@
     {
       "source": "Total Power Input (without corr)",
       "target": "Electric Power Input (without correction)",
+      "exact_aliases": ["Total Power Input"],
       "bucket": "A",
       "required": true,
       "notes": "Must be filled by lab; importer does not invent this from BUH/Virtual Back-up"
@@ -257,6 +266,7 @@
     {
       "source": "Heating Capacity (without corr)",
       "target": "Heating Capacity (without corr)",
+      "exact_aliases": ["Measured Heating Capacity"],
       "bucket": "A",
       "required": true,
       "aliases": ["Heating Capacity              (without corr)"]
@@ -264,6 +274,7 @@
     {
       "source": "Heating Capacity (corrected)",
       "target": "Heating Capacity (corrected)",
+      "exact_aliases": ["Effective Heating Capacity"],
       "bucket": "A",
       "required": false,
       "notes": "Only if lab provides it — importer does not copy from without-corr"
@@ -271,6 +282,7 @@
     {
       "source": "Electric Power Input (corrected)",
       "target": "Electric Power Input (corrected)",
+      "exact_aliases": ["Effective Power Input"],
       "bucket": "A",
       "required": false,
       "aliases": ["Total Power Input (corrected)"],
@@ -293,7 +305,7 @@
       "source": "T_H_calc",
       "target": "T_H_calc",
       "bucket": "A",
-      "required": true
+      "required": false
     },
     {
       "source": "Q_HB",

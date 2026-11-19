@@ -92,6 +92,9 @@ Version numbers match `flask_app/VERSION` and the `tool_version` column on summa
 
 ### Fixed
 
+- **Import stores a power column as corrected only when the header says it is corrected**, so `Total Power Input` becomes the uncorrected electric power alone and `Effective Power Input` the corrected one, while the older `Total Power Input (without corr)` and `Total Power Input (corrected)` headers import as before.
+- **A cooling sheet is refused by a heating import map, and the new measured-capacity headers map onto the columns the tool already reads**: `Measured Heating Capacity` and `Effective Heating Capacity` become the uncorrected and corrected heating capacity, `Measured Cooling Capacity` becomes the uncorrected cooling capacity, and the older capacity headers import as before.
+- **A sheet without `T_H_calc` still gets a COP**, and the missing `T_H_calc` mean stays empty instead of being calculated or set to 0.
 - **Q, P and COP on Period Statistics were dashes.** The period cache looked for corrected-with-BUH Q / P / COP columns on the sheet, which Plotdaten does not carry. It now uses the same analysis-time calculation as the Guideline Windows evaluation means, on Save and on Apply. **Compute missing scores** on Guideline Windows refreshes saved periods whose Q, P or COP is still empty, without clearing clocks. Duration, temperatures, dTreturn and the D / D1 / D2 labels are unchanged
 - **Import elapsed time stays continuous when the date changes.** Text dates in day-month-year form (`DD.MM.YYYY`, `DD/MM/YYYY`, `DD-MM-YYYY`) are read day-first. Excel date cells and ISO dates (`YYYY-MM-DD`) are unchanged. Re-import any workbook that crosses midnight; Plotdaten files already written keep the old `time_elapsed`
 - A cycle cut from one defrost (or standby) **end** to the next now gets a **second D / S** span; a cut from start to start stays one span

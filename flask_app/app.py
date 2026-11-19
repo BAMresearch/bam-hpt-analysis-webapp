@@ -1694,8 +1694,7 @@ def calculate_derived_quantities(df):
     if 'T_return_emu' in df_calc.columns and 'Q_BA' in df_calc.columns and 'mass flow' in df_calc.columns:
         df_calc['T_B_calc'] = df_calc['T_return_emu'] - (df_calc['Q_BA'] / (df_calc['mass flow'] * 4.183))
     
-    if 'T_supply' in df_calc.columns and 'Q_HB' in df_calc.columns and 'mass flow' in df_calc.columns:
-        df_calc['T_H_calc'] = df_calc['T_supply'] + (df_calc['Q_HB'] / (df_calc['mass flow'] * 4.183))
+    # T_H_calc is taken from the sheet only; it is never calculated from Q_HB.
     
     print(f"Final columns after calculation: {list(df_calc.columns)}")
     return df_calc
@@ -2436,8 +2435,9 @@ ANALYSIS_LAB_CORR_COLUMNS = ('Heating Capacity (corrected)', 'Electric Power Inp
 ANALYSIS_SUPPLIED_COLUMNS = ANALYSIS_LAB_CORR_COLUMNS + ('Electrical power input BUH',)
 
 # Sheet columns a template may not carry at all: water-to-water has no outdoor air, and
-# the one-mass building model no longer outputs Q_BA. Absent → mean None (n/a), never 0.
-ANALYSIS_OPTIONAL_SHEET_COLUMNS = ('T_outdoor (DB)', 'T_outdoor (WB)', 'Q_BA')
+# the one-mass building model no longer outputs Q_BA or T_H_calc (its heating-system
+# temperature is T_return_calc). Absent → mean None (n/a), never 0.
+ANALYSIS_OPTIONAL_SHEET_COLUMNS = ('T_outdoor (DB)', 'T_outdoor (WB)', 'Q_BA', 'T_H_calc')
 
 # Plain period averages: sheet column → results column.
 ANALYSIS_AVERAGE_DB_COLUMNS = {
@@ -4952,13 +4952,11 @@ def calculate_derived_quantities(df):
     else:
         print("Missing columns for T_B_calc calculation")
     
-    if 'T_H_calc' not in df_calc.columns and 'T_supply' in df_calc.columns and 'Q_HB' in df_calc.columns and 'mass flow' in df_calc.columns:
-        df_calc['T_H_calc'] = df_calc['T_supply'] + (df_calc['Q_HB'] / (df_calc['mass flow'] * 4.183))
-        print(f"Calculated T_H_calc: {df_calc['T_H_calc'].iloc[0] if len(df_calc) > 0 else 'N/A'}")
-    elif 'T_H_calc' in df_calc.columns:
+    # T_H_calc is taken from the sheet only; it is never calculated from Q_HB.
+    if 'T_H_calc' in df_calc.columns:
         print(f"Using existing T_H_calc: {df_calc['T_H_calc'].iloc[0] if len(df_calc) > 0 else 'N/A'}")
     else:
-        print("Missing columns for T_H_calc calculation")
+        print("No T_H_calc on the sheet; left absent")
     
     # Add debug prints for existing variables
     if 'Q_HB' in df_calc.columns:
