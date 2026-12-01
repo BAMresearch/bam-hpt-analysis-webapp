@@ -115,6 +115,10 @@ def get_default_condition_set_id() -> str:
 
 
 COOLING_CONDITION_SET_ID = 'ecodesign_cooling_fan_coil'
+# Cooling at 18 °C outlet. Only letter A exists. Never inferred from data:
+# a row is on this set only when its condition_set_id says so.
+COOLING_18_CONDITION_SET_ID = 'ecodesign_cooling_18'
+COOLING_CONDITION_SET_IDS = (COOLING_CONDITION_SET_ID, COOLING_18_CONDITION_SET_ID)
 
 
 def condition_set_id_for_duty(duty: Any) -> str:
@@ -130,10 +134,17 @@ def condition_set_id_for_duty(duty: Any) -> str:
 
 
 def is_cooling_condition_set(condition_set_id: Optional[str]) -> bool:
-    """True for the fan-coil cooling set. Only its flow is scored, against a fixed cooling flow."""
+    """True for either cooling set (fan coil or 18 °C outlet). Only flow is scored, against a fixed cooling flow."""
     if condition_set_id is None:
         return False
-    return _resolve_condition_set_id(str(condition_set_id).strip()) == COOLING_CONDITION_SET_ID
+    return _resolve_condition_set_id(str(condition_set_id).strip()) in COOLING_CONDITION_SET_IDS
+
+
+def is_cooling_18_condition_set(condition_set_id: Optional[str]) -> bool:
+    """True only for the 18 °C outlet cooling set."""
+    if condition_set_id is None:
+        return False
+    return _resolve_condition_set_id(str(condition_set_id).strip()) == COOLING_18_CONDITION_SET_ID
 
 
 def get_condition_set(condition_set_id: Optional[str] = None) -> Dict[str, Any]:
@@ -350,6 +361,119 @@ def resolve_climate_application(climate: Optional[str] = None,
     return clim, app
 
 
+# --- Typed values per application ------------------------------------------
+# One profile is one unit. These keys hold a value typed for one application.
+# Heating (capacity, flow type, flow, pressure): an LT or HT row reads only its
+# own key, and an empty one means no setpoint for that check. An MT row, and a
+# row with no application, reads only the single keys pdesign_kw, flow_type,
+# flow_set_value and dp_set_bar (the profile form's MT inputs); the retired
+# pdesign_mt_kw / flow_type_mt / flow_set_mt / dp_set_mt_bar are never read.
+# The water-to-water source (flow type, flow, pressure) follows the same rule:
+# LT / HT read only their own keys; MT and no application read only the single
+# source_flow_type, source_flow_set_value and dp_source_set_bar. The retired
+# source_flow_type_mt / source_flow_set_mt / dp_source_mt_bar are never read.
+# These resolvers derive nothing; a
+# flow computed from an application capacity is a separate, last fallback
+# (computed_heating_flow_set). A source flow is never computed.
+
+PDESIGN_APP_KEYS = {'LT': 'pdesign_lt_kw', 'MT': 'pdesign_kw', 'HT': 'pdesign_ht_kw'}
+FLOW_SET_APP_KEYS = {'LT': 'flow_set_lt', 'MT': 'flow_set_value', 'HT': 'flow_set_ht'}
+FLOW_TYPE_APP_KEYS = {'LT': 'flow_type_lt', 'MT': 'flow_type', 'HT': 'flow_type_ht'}
+DP_SET_APP_KEYS = {'LT': 'dp_set_lt_bar', 'MT': 'dp_set_bar', 'HT': 'dp_set_ht_bar'}
+# The single heating keys: the MT column (and a row with no application). The
+# same keys as the MT entries above.
+HEATING_SINGLE_KEYS = {'pdesign': 'pdesign_kw', 'flow_type': 'flow_type',
+                       'flow_set': 'flow_set_value', 'dp_set': 'dp_set_bar'}
+# Retired MT heating keys: never read; the profile save route removes them.
+RETIRED_HEATING_MT_KEYS = ('pdesign_mt_kw', 'flow_type_mt', 'flow_set_mt', 'dp_set_mt_bar')
+HEATING_FLOW_TYPES = ('volume', 'mass')
+SOURCE_FLOW_APP_KEYS = {'LT': 'source_flow_set_lt', 'MT': 'source_flow_set_value',
+                        'HT': 'source_flow_set_ht'}
+SOURCE_FLOW_TYPE_APP_KEYS = {'LT': 'source_flow_type_lt', 'MT': 'source_flow_type',
+                             'HT': 'source_flow_type_ht'}
+DP_SOURCE_APP_KEYS = {'LT': 'dp_source_lt_bar', 'MT': 'dp_source_set_bar', 'HT': 'dp_source_ht_bar'}
+# The single source keys: the MT column (and a row with no application). The
+# same keys as the MT entries above; the profile form's MT source inputs.
+SOURCE_SINGLE_KEYS = {'flow_type': 'source_flow_type', 'flow_set': 'source_flow_set_value',
+                      'dp_set': 'dp_source_set_bar'}
+# Retired MT source keys: never read; the profile save route removes them.
+RETIRED_SOURCE_MT_KEYS = ('source_flow_type_mt', 'source_flow_set_mt', 'dp_source_mt_bar')
+# Air-to-water cooling is shown as two columns. LT is the fan-coil set
+# (ecodesign_cooling_fan_coil): pdesignc_kw, cooling_flow_type,
+# cooling_flow_set_value, dp_cooling_set_bar. HT is the 18 °C outlet set
+# (ecodesign_cooling_18): the four keys below, read only for a row on that set.
+# An empty HT key means no value: it never falls back to an LT key.
+COOLING_18_KEYS = ('pdesignc_18_kw', 'cooling_flow_set_18')
+COOLING_FLOW_TYPE_HT_KEY = 'cooling_flow_type_ht'
+DP_COOLING_HT_SET_KEY = 'dp_cooling_ht_bar'
+COOLING_HT_PROFILE_KEYS = ('pdesignc_18_kw', COOLING_FLOW_TYPE_HT_KEY,
+                           'cooling_flow_set_18', DP_COOLING_HT_SET_KEY)
+APPLICATION_PROFILE_KEYS = (tuple(PDESIGN_APP_KEYS.values()) + tuple(FLOW_SET_APP_KEYS.values())
+                            + tuple(SOURCE_FLOW_APP_KEYS.values()) + COOLING_18_KEYS)
+
+
+def application_value(profile: Optional[Dict[str, Any]], keys: Dict[str, str],
+                      application: Optional[str]) -> Optional[Any]:
+    """The value typed for ``application`` under ``keys``, or None when empty.
+
+    None means the caller uses its single value. An unknown or empty
+    application also gives None.
+    """
+    app = normalize_application(application)
+    if not profile or not app or app not in keys:
+        return None
+    raw = profile.get(keys[app])
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return raw
+
+
+def heating_application(application: Optional[str]) -> str:
+    """'LT' or 'HT' for such a row; 'MT' for MT, an empty or an unknown one."""
+    app = normalize_application(application)
+    return app if app in ('LT', 'HT') else 'MT'
+
+
+def heating_app_value(profile: Optional[Dict[str, Any]], keys: Dict[str, str],
+                      single_key: str, application: Optional[str]) -> Optional[Any]:
+    """The heating value an ``application`` row reads, or None.
+
+    LT / HT: only ``keys[app]``; empty is None (no setpoint, no fallback).
+    MT and no application: ``keys['MT']``, else ``single_key``. For heating
+    and the water-to-water source the two are the same single key
+    (pdesign_kw, flow_type, flow_set_value, source_flow_type,
+    source_flow_set_value), so MT reads only that.
+    """
+    if not profile:
+        return None
+    app = heating_application(application)
+    use_single = app == 'MT' and single_key != keys[app]
+    for key in ((keys[app], single_key) if use_single else (keys[app],)):
+        raw = profile.get(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        return raw
+    return None
+
+
+def heating_app_own_only(profile: Optional[Dict[str, Any]], application: Optional[str]) -> bool:
+    """True for an LT / HT row of a resolved profile: nothing but its own keys.
+
+    Such a row falls back neither to the single keys, nor to hp_design, nor to
+    the row's stored Deviations flow set.
+    """
+    return bool(profile) and heating_application(application) in ('LT', 'HT')
+
+
+def resolve_heating_flow_type(profile: Optional[Dict[str, Any]],
+                              application: Optional[str]) -> Optional[str]:
+    """'volume' / 'mass' for the row's application (see heating_app_value), or None."""
+    raw = heating_app_value(profile, FLOW_TYPE_APP_KEYS, HEATING_SINGLE_KEYS['flow_type'],
+                            application)
+    ft = str(raw or '').strip().lower()
+    return ft if ft in HEATING_FLOW_TYPES else None
+
+
 # --- Water-to-water heating source -----------------------------------------
 
 SOURCE_FLOW_MODES = ('fixed', 'variable')
@@ -395,12 +519,20 @@ def get_source_variable_delta_t(profile: Optional[Dict[str, Any]],
     return float(block['delta_T_variable_source_flow'])
 
 
-def resolve_source_flow(profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def resolve_source_flow(profile: Optional[Dict[str, Any]],
+                        application: Optional[str] = None) -> Dict[str, Any]:
     """Source flow setting from the profile's source_flow_* keys.
 
     Returns {mode, flow_type, flow_set_value}. mode is 'fixed', 'variable' or None
     (not set). Only fixed mode carries a type and a value, either of which may be
     None. Never reads the sink flow_type / flow_set_value.
+
+    ``application`` is the row's LT / MT / HT. Type and flow are each read like
+    heating (``heating_app_value``): LT / HT read only ``source_flow_type_<app>``
+    and ``source_flow_set_<app>``, and an empty one is no setpoint. MT and no
+    application read only the single ``source_flow_type`` /
+    ``source_flow_set_value`` (never the retired ``_mt`` keys). Nothing is
+    calculated.
     """
     out: Dict[str, Any] = {'mode': None, 'flow_type': None, 'flow_set_value': None}
     if not _is_water_water(profile):
@@ -410,51 +542,197 @@ def resolve_source_flow(profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         return out
     out['mode'] = mode
     if mode == 'fixed':
-        ft = str(profile.get('source_flow_type') or '').strip().lower()
+        ft = str(heating_app_value(profile, SOURCE_FLOW_TYPE_APP_KEYS,
+                                   SOURCE_SINGLE_KEYS['flow_type'], application)
+                 or '').strip().lower()
         out['flow_type'] = ft if ft in SOURCE_FLOW_TYPES else None
-        fv = profile.get('source_flow_set_value')
+        fv = heating_app_value(profile, SOURCE_FLOW_APP_KEYS,
+                               SOURCE_SINGLE_KEYS['flow_set'], application)
         out['flow_set_value'] = float(fv) if fv not in (None, '') else None
     return out
 
 
 # --- Air-to-water cooling design (flow scored when fixed) ------------------
 
-COOLING_FLOW_MODES = ('fixed', 'variable')
+COOLING_FLOW_MODES = ('fixed', 'variable', 'per_test')
 COOLING_FLOW_TYPES = ('volume', 'mass')
+# Row flow labels that mean variable flow under per_test (same rule as heating).
+VARIABLE_FLOW_LABELS = ('var', 'variable')
+
+
+def cooling_row_flow_mode(profile: Optional[Dict[str, Any]],
+                          flow_config: Any = None) -> Optional[str]:
+    """The cooling flow mode a cooling row is scored with: 'fixed', 'variable' or None.
+
+    Profile ``cooling_flow_mode`` fixed or variable wins and the row label is
+    ignored. ``per_test`` reads the cooling row's own ``flow_config`` only:
+    var / variable is variable, anything else (fixed, std, blank, other) is
+    fixed — the rule heating per_test uses. Never reads the heating flow_mode.
+    Empty mode (not set) gives None.
+    """
+    mode = str((profile or {}).get('cooling_flow_mode') or '').strip().lower()
+    if mode in ('fixed', 'variable'):
+        return mode
+    if mode == 'per_test':
+        fc = str(flow_config or '').strip().lower()
+        return 'variable' if fc in VARIABLE_FLOW_LABELS else 'fixed'
+    return None
 
 
 def _is_air_water(profile: Optional[Dict[str, Any]]) -> bool:
     return str((profile or {}).get('unit_type') or '').strip().lower() == 'air_water'
 
 
-def resolve_cooling_design(profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def resolve_cooling_design(profile: Optional[Dict[str, Any]],
+                           condition_set_id: Optional[str] = None,
+                           flow_config: Any = None) -> Dict[str, Any]:
     """Cooling design capacity and cooling water flow from the profile's cooling keys.
 
     Returns {pdesignc_kw, mode, flow_type, flow_set_value}; all None unless the
     profile is air_water. The capacity does not depend on the mode. mode is
-    'fixed', 'variable' or None (not set); only fixed mode carries a type and a
-    value, either of which may be None. Both numbers are typed by the analyst:
+    'fixed', 'variable' or None (not set); a per_test profile gives the row's
+    mode from ``flow_config`` (``cooling_row_flow_mode``). Only fixed mode
+    carries a type and a value, either of which may be None. Both numbers are typed by the analyst:
     neither is derived from the other. Never reads the heating pdesign_kw /
     flow_mode / flow_type / flow_set_value or the source_flow_* keys. A cooling
     row's flow is compared with the fixed cooling flow, and its stored cooling
     capacity with the building cooling load scaled from ``pdesignc_kw``.
+
+    For ``condition_set_id`` = ecodesign_cooling_18 (the HT column) the
+    capacity is read from ``pdesignc_18_kw``, the type from
+    ``cooling_flow_type_ht`` and the fixed flow from ``cooling_flow_set_18``;
+    an empty one stays None and never falls back to ``pdesignc_kw`` /
+    ``cooling_flow_type`` / ``cooling_flow_set_value``. Only the mode is
+    shared. Any other id (or none) reads the fan-coil (LT) keys, as before.
     """
     out: Dict[str, Any] = {'pdesignc_kw': None, 'mode': None,
                            'flow_type': None, 'flow_set_value': None}
     if not _is_air_water(profile):
         return out
-    cap = profile.get('pdesignc_kw')
+    use_18 = is_cooling_18_condition_set(condition_set_id)
+    cap_key = 'pdesignc_18_kw' if use_18 else 'pdesignc_kw'
+    flow_key = 'cooling_flow_set_18' if use_18 else 'cooling_flow_set_value'
+    type_key = COOLING_FLOW_TYPE_HT_KEY if use_18 else 'cooling_flow_type'
+    cap = profile.get(cap_key)
     out['pdesignc_kw'] = float(cap) if cap not in (None, '') else None
-    mode = str(profile.get('cooling_flow_mode') or '').strip().lower()
-    if mode not in COOLING_FLOW_MODES:
+    mode = cooling_row_flow_mode(profile, flow_config)
+    if mode is None:
         return out
     out['mode'] = mode
     if mode == 'fixed':
-        ft = str(profile.get('cooling_flow_type') or '').strip().lower()
+        ft = str(profile.get(type_key) or '').strip().lower()
         out['flow_type'] = ft if ft in COOLING_FLOW_TYPES else None
-        fv = profile.get('cooling_flow_set_value')
+        fv = profile.get(flow_key)
         out['flow_set_value'] = float(fv) if fv not in (None, '') else None
     return out
+
+
+# --- Flow computed from an application capacity (read time, never saved) ----
+# Water: cp 4183 J/(kg·K). Mass flow only: a volume flow is never computed.
+FLOW_CALC_CP_J_PER_KG_K = 4183.0
+# Both cooling sets: 5 K. Heating ΔT is the condition set's delta_T_variable_flow.
+COOLING_FLOW_CALC_DELTA_T_K = 5.0
+# Which empty flow box may be computed from which capacity box. MT is
+# flow_set_value from pdesign_kw. A source flow is never computed.
+HEATING_FLOW_CALC_PAIRS = {app: (FLOW_SET_APP_KEYS[app], PDESIGN_APP_KEYS[app])
+                           for app in ('LT', 'MT', 'HT')}
+COOLING_FLOW_CALC_PAIRS = {'fan_coil': ('cooling_flow_set_value', 'pdesignc_kw'),
+                           '18': ('cooling_flow_set_18', 'pdesignc_18_kw')}
+
+
+def flow_from_capacity(capacity_kw: Any, delta_t_k: Any, flow_type: Any) -> Optional[float]:
+    """capacity_kW × 1000 / (4183 × ΔT) kg/s, for flow type ``mass`` only.
+
+    None for ``volume`` or an empty type (an empty volume box stays unscored),
+    and when a number is missing or not positive.
+    """
+    cap = _finite_float(capacity_kw)
+    dt = _finite_float(delta_t_k)
+    if str(flow_type or '').strip().lower() != 'mass':
+        return None
+    if cap is None or dt is None or cap <= 0 or dt <= 0:
+        return None
+    return cap * 1000.0 / (FLOW_CALC_CP_J_PER_KG_K * dt)
+
+
+def _computed_flow(profile: Optional[Dict[str, Any]], flow_key: str, cap_key: str,
+                   flow_type: Any, delta_t_k: Any) -> Optional[Dict[str, Any]]:
+    """The computed flow when ``flow_key`` is empty and ``cap_key`` is filled."""
+    if not profile:
+        return None
+    if _finite_float(profile.get(flow_key)) is not None:
+        return None  # a typed number always wins
+    ft = str(flow_type or '').strip().lower()
+    value = flow_from_capacity(profile.get(cap_key), delta_t_k, ft)
+    if value is None:
+        return None
+    return {'flow_type': ft, 'flow_set_value': value, 'unit': 'kg/s',
+            'capacity_kw': _finite_float(profile.get(cap_key)), 'capacity_key': cap_key,
+            'delta_t_k': float(delta_t_k), 'flow_key': flow_key, 'computed': True}
+
+
+def heating_delta_t_variable_flow(application: Optional[str],
+                                  condition_set_id: Optional[str] = None) -> Optional[float]:
+    """The condition set's delta_T_variable_flow for LT / MT / HT, or None."""
+    app = normalize_application(application)
+    cid = condition_set_id
+    if cid is not None and is_cooling_condition_set(cid):
+        cid = None
+    block = get_condition_set(cid).get('delta_T_variable_flow') or {}
+    return _finite_float(block.get(app)) if app else None
+
+
+def computed_heating_flow_set(profile: Optional[Dict[str, Any]], application: Optional[str],
+                              condition_set_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Heating flow for ``application`` computed from that column's capacity, or None.
+
+    Only when the column's own flow type is mass (volume or an empty type
+    computes nothing), its own flow box is empty and its own capacity box is
+    filled. LT and HT read only ``flow_type_<app>``, ``flow_set_<app>`` and
+    ``pdesign_<app>_kw``. MT (and a row with no application) reads only
+    flow_type, flow_set_value and pdesign_kw. ΔT is the condition set's delta_T_variable_flow (LT
+    5 K, MT 8 K, HT 10 K). The caller uses it only after its own other sources
+    are empty. Read at query time; nothing is written to the profile.
+    """
+    if not profile:
+        return None
+    app = heating_application(application)
+    flow_key, cap_key = HEATING_FLOW_CALC_PAIRS[app]
+    flow = heating_app_value(profile, FLOW_SET_APP_KEYS, HEATING_SINGLE_KEYS['flow_set'], app)
+    if _finite_float(flow) is not None:
+        return None  # a typed number always wins
+    ft = resolve_heating_flow_type(profile, app)
+    cap = _finite_float(profile.get(cap_key))
+    dt = heating_delta_t_variable_flow(app, condition_set_id)
+    value = flow_from_capacity(cap, dt, ft)
+    if value is None:
+        return None
+    return {'flow_type': ft, 'flow_set_value': value, 'unit': 'kg/s',
+            'capacity_kw': cap, 'capacity_key': cap_key,
+            'delta_t_k': float(dt), 'flow_key': flow_key, 'computed': True}
+
+
+def computed_cooling_flow_set(profile: Optional[Dict[str, Any]],
+                              condition_set_id: Optional[str] = None,
+                              flow_config: Any = None) -> Optional[Dict[str, Any]]:
+    """Cooling flow computed from the cooling capacity of the row's set, or None.
+
+    Fan coil (LT): ``cooling_flow_set_value`` from ``pdesignc_kw`` with type
+    ``cooling_flow_type``. 18 °C outlet (HT): ``cooling_flow_set_18`` from
+    ``pdesignc_18_kw`` with type ``cooling_flow_type_ht`` only. Air-to-water,
+    cooling flow mode fixed (or per_test with a row label treated as fixed, see
+    ``cooling_row_flow_mode``) and that column's own type mass only; ΔT 5 K.
+    Read at query time; nothing is written to the profile.
+    """
+    if not _is_air_water(profile):
+        return None
+    if cooling_row_flow_mode(profile, flow_config) != 'fixed':
+        return None
+    use_18 = is_cooling_18_condition_set(condition_set_id)
+    flow_key, cap_key = COOLING_FLOW_CALC_PAIRS['18' if use_18 else 'fan_coil']
+    type_key = COOLING_FLOW_TYPE_HT_KEY if use_18 else 'cooling_flow_type'
+    return _computed_flow(profile, flow_key, cap_key, profile.get(type_key),
+                          COOLING_FLOW_CALC_DELTA_T_K)
 
 
 # --- Hybrid switch temperatures (stored, not scored) ------------------------
@@ -853,29 +1131,84 @@ def resolve_dp_set_bar(profile: Optional[Dict[str, Any]],
     return value
 
 
+def resolve_heating_dp_set_bar(profile: Optional[Dict[str, Any]],
+                               application: Optional[str]) -> Optional[float]:
+    """Heating sink pressure set in bar for the row's application, or None.
+
+    LT / HT: only ``dp_set_<app>_bar``; empty means no pressure check. MT and
+    no application: only ``dp_set_bar``. Read the same way as
+    ``resolve_dp_set_bar`` (positive bar, used as typed).
+    """
+    if not profile:
+        return None
+    app = heating_application(application)
+    return resolve_dp_set_bar(profile, DP_SET_APP_KEYS[app])
+
+
+def resolve_source_dp_set_bar(profile: Optional[Dict[str, Any]],
+                              application: Optional[str]) -> Optional[float]:
+    """Water-to-water source pressure set in bar for the row's application, or None.
+
+    LT / HT: only ``dp_source_<app>_bar``; empty means no source pressure check
+    (never ``dp_source_set_bar``). MT and no application: only
+    ``dp_source_set_bar`` (never the retired ``dp_source_mt_bar``).
+    """
+    if not profile:
+        return None
+    app = heating_application(application)
+    return resolve_dp_set_bar(profile, DP_SOURCE_APP_KEYS[app])
+
+
+# Reason prefix for an LT / HT row whose own box is empty: the caller must not
+# fall back to hp_design.
+PROFILE_APP_EMPTY = 'profile_app_empty'
+
+
 def resolve_flow_set(file_name: Optional[str] = None,
                      hp_id: Any = None,
-                     profile_id: Optional[str] = None) -> Tuple[Optional[str], Optional[float], str]:
-    """Return (flow_type, flow_set_value, reason)."""
+                     profile_id: Optional[str] = None,
+                     application: Optional[str] = None) -> Tuple[Optional[str], Optional[float], str]:
+    """Return (flow_type, flow_set_value, reason).
+
+    ``application`` is the row's LT / MT / HT. Each application has its own
+    ``flow_type_<app>`` and ``flow_set_<app>``. LT / HT read only those; an
+    empty one gives no flow and the reason ``profile_app_empty`` (the caller
+    must not use hp_design). MT and no application read only ``flow_type`` /
+    ``flow_set_value``. Nothing is derived from capacity here:
+    see ``computed_heating_flow_set``.
+    """
     profile, reason = resolve_profile(file_name=file_name, hp_id=hp_id, profile_id=profile_id)
     if profile is None:
         return None, None, reason
-    ft = profile.get('flow_type')
-    fv = profile.get('flow_set_value')
+    ft = resolve_heating_flow_type(profile, application)
+    fv = heating_app_value(profile, FLOW_SET_APP_KEYS, HEATING_SINGLE_KEYS['flow_set'], application)
     if ft and fv is not None:
-        return str(ft), float(fv), f'profile:{profile.get("profile_id")}:{reason}'
+        return ft, float(fv), f'profile:{profile.get("profile_id")}:{reason}'
+    if heating_app_own_only(profile, application):
+        return None, None, f'{PROFILE_APP_EMPTY}:{profile.get("profile_id")}'
     return None, None, f'profile_incomplete:{profile.get("profile_id")}'
 
 
 def resolve_pdesign(file_name: Optional[str] = None,
                     hp_id: Any = None,
-                    profile_id: Optional[str] = None) -> Tuple[Optional[float], str]:
+                    profile_id: Optional[str] = None,
+                    application: Optional[str] = None) -> Tuple[Optional[float], str]:
+    """Return (pdesign_kw, reason).
+
+    ``application`` is the row's LT / MT / HT. LT / HT read only
+    ``pdesign_<app>_kw``; an empty one gives None with the reason
+    ``profile_app_empty`` (the caller must not use hp_design). MT and no
+    application read only ``pdesign_kw``.
+    """
     profile, reason = resolve_profile(file_name=file_name, hp_id=hp_id, profile_id=profile_id)
     if profile is None:
         return None, reason
-    if profile.get('pdesign_kw') is None:
-        return None, f'profile_incomplete:{profile.get("profile_id")}'
-    return float(profile['pdesign_kw']), f'profile:{profile.get("profile_id")}:{reason}'
+    typed = heating_app_value(profile, PDESIGN_APP_KEYS, HEATING_SINGLE_KEYS['pdesign'], application)
+    if typed is not None:
+        return float(typed), f'profile:{profile.get("profile_id")}:{reason}'
+    if heating_app_own_only(profile, application):
+        return None, f'{PROFILE_APP_EMPTY}:{profile.get("profile_id")}'
+    return None, f'profile_incomplete:{profile.get("profile_id")}'
 
 
 def hp_id_from_profile(profile_id: Optional[str]) -> Optional[int]:

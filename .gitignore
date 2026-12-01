@@ -113,6 +113,9 @@ instance/
 .coverage
 htmlcov/
 
+# Local checks. The webapp does not load this folder.
+scripts/
+
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
@@ -123,6 +126,13 @@ notebooks/database.ipynb
 # Word copy of the quick guide — Markdown in docs/ is the source of truth.
 docs/QuickGuide.docx
 docs/sync_quickguide_docx.py
+
+# Local working notes and unused logo files. They stay on this machine.
+docs/EN14511_PUMP_CORRECTIONS.md
+docs/FOLDER03_HEADER_CHECK.md
+docs/SYNTHETIC_MEANS.md
+docs/img/eu-funded-dark.png
+docs/img/eu-funded-light.png
 
 # Backup files
 *.bak

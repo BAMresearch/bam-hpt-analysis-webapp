@@ -33,6 +33,18 @@
   .clock-grid th { font-weight: 600; color: #495057; }
   .clock-grid input.form-control, .clock-grid select.form-control { font-size: .78rem; padding: .1rem .3rem; height: auto; }
   .clock-note { color: #8a6d3b; font-size: .78rem; }
+  /* A long sheet has no finer progress than "this file". The dot and the
+     elapsed time are what show the page is still working. */
+  .small-help.is-working { color: #212529; }
+  .work-dot {
+    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: #007bff; margin-right: 6px; vertical-align: middle;
+    animation: work-dot 1s ease-in-out infinite;
+  }
+  @keyframes work-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .25; }
+  }
 </style>
 {% endblock %}
 
@@ -182,6 +194,8 @@
           entries here, file by file, after you confirm. Already-saved parents are <b>not</b> rewritten —
           to change a file you can see, open it, <b>Edit clocks</b> and <b>Save all clocks</b>; to redo a
           whole pass, <b>Clear</b> first. Nothing runs until you confirm.
+          While a file is calculating, a clock on this line keeps counting: a large sheet can take
+          several minutes, and the page is not frozen.
         </span>
       </div>
     </div>
@@ -1037,19 +1051,70 @@
     }
   }
 
+  var _workClockTimer = null;
+  var _workClockEl = null;
+
+  function fmtWorkElapsed(ms) {
+    var sec = Math.max(0, Math.floor(ms / 1000));
+    var m = Math.floor(sec / 60);
+    sec = sec % 60;
+    if (m <= 0) { return sec + ' s'; }
+    return m + ' min ' + (sec < 10 ? '0' : '') + sec + ' s';
+  }
+
+  function stopWorkClock() {
+    if (_workClockTimer) { clearInterval(_workClockTimer); _workClockTimer = null; }
+    if (_workClockEl) { _workClockEl.classList.remove('is-working'); _workClockEl = null; }
+  }
+
+  /** `html(elapsed)` is written once. Later ticks update `.work-elapsed` only,
+   *  so the dot keeps pulsing instead of restarting every second. A large sheet
+   *  has no finer progress than this clock. */
+  function startWorkClock(statusEl, html) {
+    stopWorkClock();
+    if (!statusEl) { return; }
+    _workClockEl = statusEl;
+    statusEl.classList.add('is-working');
+    var t0 = Date.now();
+    statusEl.innerHTML = html(fmtWorkElapsed(0));
+    _workClockTimer = setInterval(function () {
+      var slot = statusEl.querySelector('.work-elapsed');
+      if (!slot) { return; }
+      slot.textContent = fmtWorkElapsed(Date.now() - t0);
+    }, 1000);
+  }
+
+  function workClockSentence(elapsed) {
+    return '<span class="work-dot" aria-hidden="true"></span>'
+      + '<b>Still working, <span class="work-elapsed">' + elapsed + '</span>.</b> '
+      + 'A large sheet stays on this line until it finishes. The page is not frozen — '
+      + 'this clock keeps moving. Leave this tab open.';
+  }
+
   /** Ask the server to (re-)derive the clocks. All clock rules live server-side.
       `redetect` are the rowids whose reset was pressed: those ignore the saved
       second D/S span for this one call and detect the drop again. */
   async function proposeClocks(rowids, redetect) {
     if (!_fileName) { clockStatus('Load a file first.'); return; }
-    clockStatus('Deriving guideline clocks for this file…');
-    var resp = await fetch('/api/cycle_extract/propose_periods', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ file_name: _fileName, rowids: rowids || null,
-                             overrides: _clockOverrides, default_kind: defaultKind(),
-                             redetect_ds2: redetect || null })
+    startWorkClock(document.getElementById('clockStatus'), function (elapsed) {
+      return 'Deriving guideline clocks for <span class="mono">' + esc(_fileName) + '</span>. '
+        + workClockSentence(elapsed);
     });
-    var d = await readJson(resp);
+    var d;
+    try {
+      var resp = await fetch('/api/cycle_extract/propose_periods', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ file_name: _fileName, rowids: rowids || null,
+                               overrides: _clockOverrides, default_kind: defaultKind(),
+                               redetect_ds2: redetect || null })
+      });
+      d = await readJson(resp);
+    } catch (err) {
+      stopWorkClock();
+      clockStatus('Clocks: ' + esc(String(err)));
+      return;
+    }
+    stopWorkClock();
     if (!d.success) { clockStatus('Clocks: ' + esc(d.message || 'failed')); return; }
     _clockLengths = d.lengths || _clockLengths;
     (d.entries || []).forEach(function(p) { _clockProposals[p.rowid] = p; });
@@ -1094,15 +1159,25 @@
       clockStatus('Nothing to save for rowid ' + rid + ' — no periods were derived.');
       return;
     }
-    clockStatus('Saving clocks for rowid ' + rid + '…');
-    var resp = await fetch('/api/cycle_extract/save_periods', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        rowid: rid, kind: pr.kind, begins_in: pr.begins_in,
-        transition_time: pr.transition_time, periods: pr.periods
-      })
+    startWorkClock(document.getElementById('clockStatus'), function (elapsed) {
+      return 'Saving clocks for rowid ' + rid + '. ' + workClockSentence(elapsed);
     });
-    var d = await readJson(resp);
+    var d;
+    try {
+      var resp = await fetch('/api/cycle_extract/save_periods', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          rowid: rid, kind: pr.kind, begins_in: pr.begins_in,
+          transition_time: pr.transition_time, periods: pr.periods
+        })
+      });
+      d = await readJson(resp);
+    } catch (err) {
+      stopWorkClock();
+      clockStatus('Save failed for rowid ' + rid + ': ' + esc(String(err)));
+      return;
+    }
+    stopWorkClock();
     if (!d.success) { clockStatus('Save failed for rowid ' + rid + ': ' + esc(d.message||'')); return; }
     clockStatus('Saved ' + d.saved + ' period(s) on rowid ' + rid
       + ' (buffer_s=' + d.buffer_s + ', transition marked manual).');
@@ -1122,13 +1197,23 @@
       return;
     }
     var scope = ticked.length ? (ticked.length + ' ticked row(s)') : 'every row of this file';
-    clockStatus('Saving the open clocks for ' + scope + '…');
-    var resp = await fetch('/api/cycle_extract/save_all_periods', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ file_name: _fileName, rowids: ticked.length ? ticked : null,
-                             overrides: _clockOverrides, default_kind: defaultKind() })
+    startWorkClock(document.getElementById('clockStatus'), function (elapsed) {
+      return 'Saving the open clocks for ' + scope + '. ' + workClockSentence(elapsed);
     });
-    var d = await readJson(resp);
+    var d;
+    try {
+      var resp = await fetch('/api/cycle_extract/save_all_periods', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ file_name: _fileName, rowids: ticked.length ? ticked : null,
+                               overrides: _clockOverrides, default_kind: defaultKind() })
+      });
+      d = await readJson(resp);
+    } catch (err) {
+      stopWorkClock();
+      clockStatus('Save all failed: ' + esc(String(err)));
+      return;
+    }
+    stopWorkClock();
     if (!d.success) { clockStatus('Save all failed: ' + esc(d.message || '')); return; }
     var skipped = d.skipped || [];
     var msg = 'Saved ' + d.saved_entries + ' entr' + (d.saved_entries===1?'y':'ies')
@@ -1207,7 +1292,9 @@
       + d.n_files + ' file' + (d.n_files === 1 ? '' : 's') + '.</p>';
     var note = '<p class="small-help">This is <b>not</b> the <b>Guideline Windows</b> page, which only '
       + 'reads clocks that are already stored. This writes <span class="mono">cycle_periods</span> rows '
-      + 'and marks the power split manual on the rows it fills.</p>';
+      + 'and marks the power split manual on the rows it fills. '
+      + 'A large file can take several minutes. The status line stays on that file until it finishes, '
+      + 'and a clock there keeps counting so the page does not look frozen. Leave this tab open.</p>';
 
     if (!d.n_unsaved) {
       showDbClockModal('Save clocks for the open database',
@@ -1260,36 +1347,47 @@
     _dbClockBusy = true;
     dbClockButtons(true);
     var savedEntries = 0, savedPeriods = 0, nSkipped = 0, failed = [], touchedOpenFile = false;
-    for (var i = 0; i < files.length; i++) {
-      var f = files[i];
-      dbClockStatus('File ' + (i + 1) + ' of ' + files.length + ': <span class="mono">'
-        + esc(f.file_name) + '</span> — working. Running total so far: saved '
-        + savedEntries + ', skipped ' + nSkipped
-        + (failed.length ? (', failed ' + failed.length) : '')
-        + '. This line updates when the file finishes (a large sheet can take a minute).');
-      await new Promise(function(resolve){ setTimeout(resolve, 0); });
-      var d;
-      try {
-        var resp = await fetch('/api/cycle_extract/save_all_periods', {
-          method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({ file_name: f.file_name, rowids: null,
-                                 default_kind: kind, skip_saved: true })
+    var statusEl = document.getElementById('dbClockStatus');
+    try {
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        var fileNo = i + 1;
+        var nHere = f.n_unsaved || 0;
+        var name = f.file_name;
+        startWorkClock(statusEl, function (elapsed) {
+          return 'File ' + fileNo + ' of ' + files.length + ': <span class="mono">'
+            + esc(name) + '</span>'
+            + (nHere ? (' — ' + nHere + ' cycle' + (nHere === 1 ? '' : 's')) : '')
+            + '. ' + workClockSentence(elapsed)
+            + ' Running total so far: saved ' + savedEntries + ', skipped ' + nSkipped
+            + (failed.length ? (', failed ' + failed.length) : '') + '.';
         });
-        d = await readJson(resp);
-      } catch (err) {
-        d = { success:false, message:String(err) };
+        await new Promise(function(resolve){ setTimeout(resolve, 0); });
+        var d;
+        try {
+          var resp = await fetch('/api/cycle_extract/save_all_periods', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({ file_name: name, rowids: null,
+                                   default_kind: kind, skip_saved: true })
+          });
+          d = await readJson(resp);
+        } catch (err) {
+          d = { success:false, message:String(err) };
+        }
+        if (!d.success) {
+          failed.push(name + ' — ' + (d.message || 'failed'));
+        } else {
+          savedEntries += d.saved_entries || 0;
+          savedPeriods += d.saved_periods || 0;
+          nSkipped += (d.skipped || []).length;
+          if (d.saved_entries && name === _fileName) touchedOpenFile = true;
+        }
       }
-      if (!d.success) {
-        failed.push(f.file_name + ' — ' + (d.message || 'failed'));
-      } else {
-        savedEntries += d.saved_entries || 0;
-        savedPeriods += d.saved_periods || 0;
-        nSkipped += (d.skipped || []).length;
-        if (d.saved_entries && f.file_name === _fileName) touchedOpenFile = true;
-      }
+    } finally {
+      stopWorkClock();
+      _dbClockBusy = false;
+      dbClockButtons(false);
     }
-    _dbClockBusy = false;
-    dbClockButtons(false);
 
     var msg = 'Done: ' + savedEntries + ' entr' + (savedEntries === 1 ? 'y' : 'ies') + ' written ('
       + savedPeriods + ' period rows) over ' + files.length + ' file'
@@ -1655,7 +1753,11 @@
       }
     });
 
-    status('Applying '+selected.length+' cycles…');
+    startWorkClock(document.getElementById('statusMsg'), function (elapsed) {
+      return 'Applying ' + selected.length + ' cycle' + (selected.length === 1 ? '' : 's')
+        + ( _fileName ? (' from <span class="mono">' + esc(_fileName) + '</span>') : '' )
+        + '. ' + workClockSentence(elapsed);
+    });
     if (applyBtn) applyBtn.disabled = true;
     var totalAdded=0, totalSkipped=0, errors=[];
 
@@ -1711,6 +1813,7 @@
       loadExistingEntries();
       return;
     } finally {
+      stopWorkClock();
       if (applyBtn) applyBtn.disabled = false;
     }
 

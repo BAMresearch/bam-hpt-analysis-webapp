@@ -281,6 +281,16 @@
           "tsup_set": 11.5
         }
       }
+    },
+    "ecodesign_cooling_18": {
+      "display_name": "Ecodesign cooling – 18 °C outlet",
+      "description": "Cooling at 18 °C water outlet. Only letter A is defined: outdoor dry-bulb 35 °C, water outlet 18 °C. Letters B, C and D are absent on purpose. Wet-bulb is not stored.",
+      "conditions": {
+        "A": {
+          "tdb_set": 35.0,
+          "tsup_set": 18.0
+        }
+      }
     }
   }
 }

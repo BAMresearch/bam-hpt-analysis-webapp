@@ -1,14 +1,28 @@
 {
   "profile_id": "HPT_RRT3",
-  "display_name": "HPT RRT3 placeholder (water-to-water, ~20 kW, fixed flow)",
+  "display_name": "HPT RRT3, water-to-water",
   "owner": "HPT",
   "unit_type": "water_water",
   "buh_power_cap_kw": null,
-  "pdesign_kw": 20.0,
-  "flow_type": "mass",
-  "flow_set_value": null,
+  "pdesign_kw": 19.5,
+  "flow_type": "volume",
+  "flow_set_value": 2.1,
   "flow_mode": "fixed",
   "wb_rule": "none",
-  "filename_patterns": ["HPT_RRT3*"],
-  "notes": "Public placeholder — type is a field (water_water); id stays HPT_RRT3 if type changes. Set climate and application per test (no BAM Average/MT default)."
+  "filename_patterns": [
+    "HPT_RRT3*"
+  ],
+  "notes": "Public placeholder — type is a field (water_water); id stays HPT_RRT3 if type changes. Set climate and application per test (no BAM Average/MT default).",
+  "pdesign_lt_kw": 19.5,
+  "flow_type_lt": "volume",
+  "flow_set_lt": 3.36,
+  "source_flow_mode": "fixed",
+  "source_flow_type_lt": "volume",
+  "source_flow_type": "volume",
+  "source_flow_set_lt": 3.45,
+  "source_flow_set_value": 2.87,
+  "pump_arrangement": "integrated",
+  "pump_type": "glandless",
+  "source_pump_arrangement": "integrated",
+  "source_pump_type": "glandless"
 }

@@ -1,16 +1,29 @@
 {
   "profile_id": "HPT_RRT1",
-  "display_name": "HPT RRT1 placeholder (air-to-water, ~10 kW, variable flow)",
+  "display_name": "HPT RRT1, air-to-water",
   "owner": "HPT",
   "unit_type": "air_water",
   "buh_power_cap_kw": null,
-  "pdesign_kw": 10.0,
-  "flow_type": null,
-  "flow_set_value": null,
-  "flow_mode": "variable",
+  "pdesign_kw": 11.25,
+  "flow_type": "volume",
+  "flow_set_value": 1.21,
+  "flow_mode": "fixed",
   "wb_rule": "db_minus_1k",
   "filename_patterns": [
     "HPT_RRT1*"
   ],
-  "notes": "Public placeholder — fill design/flow/BUH when the unit is confirmed. Set climate and application per test (no BAM Average/MT default)."
+  "notes": "Public placeholder — fill design/flow/BUH when the unit is confirmed. Set climate and application per test (no BAM Average/MT default).",
+  "default_climate": null,
+  "default_application": null,
+  "hp_id_aliases": [],
+  "pdesignc_kw": null,
+  "cooling_flow_mode": "fixed",
+  "cooling_flow_type": null,
+  "cooling_flow_set_value": null,
+  "pdesign_lt_kw": 9.88,
+  "pdesignc_18_kw": 17.77,
+  "cooling_flow_type_ht": "volume",
+  "cooling_flow_set_18": 3.06,
+  "pump_arrangement": "integrated",
+  "pump_type": "glandless"
 }

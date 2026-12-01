@@ -243,6 +243,18 @@
                 <h1><i class="fas fa-scatter-plot"></i> Scatter Plot Generator</h1>
                 <p class="text-muted">Generate scatter plots for selected entries grouped by HP label and flow configuration</p>
             </div>
+            <div class="mt-2" id="scatterMeanSourceGroup">
+                <span class="small font-weight-bold mr-2">Mean:</span>
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="radio" name="scatter_mean_source" id="scatter_mean_source_parent" value="parent" checked>
+                    <label class="form-check-label small" for="scatter_mean_source_parent">Parent</label>
+                </div>
+                <div class="form-check form-check-inline">
+                    <input class="form-check-input" type="radio" name="scatter_mean_source" id="scatter_mean_source_evaluation" value="evaluation">
+                    <label class="form-check-label small" for="scatter_mean_source_evaluation">Evaluation</label>
+                </div>
+                <small class="text-muted d-block">Parent: the parent-cycle mean. Evaluation: the saved evaluation-window mean of COP-flag YES rows only; a row without one is left out.</small>
+            </div>
             <button class="btn btn-outline-secondary btn-sm mt-2" type="button" data-toggle="collapse" data-target="#scatterBandsConfig" aria-expanded="false" aria-controls="scatterBandsConfig">
                 <i class="fas fa-sliders-h"></i> Mean permissible deviations (for bands)
             </button>
@@ -415,8 +427,8 @@
                     {% endfor %}
                 </div>
                 <small class="text-muted">
-                    When entries span multiple climate / application slices the plot legend shows which slice each series uses.
-                    If only one slice is selected, plots look the same as before.
+                    Each checked slice gets its own plot, and the plot title names the slice.
+                    The colour shows the lab. Unchecked slices are left out.
                 </small>
             </div>
             {% elif available_climate_app and available_climate_app|length == 1 %}
@@ -715,6 +727,9 @@
             };
         })();
         
+        const meanSourceEl = document.querySelector('input[name="scatter_mean_source"]:checked');
+        const meanSource = meanSourceEl ? meanSourceEl.value : 'parent';
+
         fetch('/generate_scatter_plots', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -724,7 +739,8 @@
                 column_name_map: columnNameMap,
                 selected_combinations: selectedCombinations,
                 selected_climate_app: selectedClimateApp,
-                scatter_mean_limits: scatterMeanLimits
+                scatter_mean_limits: scatterMeanLimits,
+                mean_source: meanSource
             })
         })
             .then(response => {
@@ -799,10 +815,12 @@
         const comboOrder = [];
         const seen = new Set();
         plots.forEach(plot => {
-            const key = `${plot.hp_label}|${plot.flow_config}`;
+            const key = `${plot.hp_label}|${plot.flow_config}|${plot.climate || ''}|${plot.application || ''}|${plot.mean_source || 'parent'}`;
             if (!seen.has(key)) {
                 seen.add(key);
-                comboOrder.push({ hp_label: plot.hp_label, flow_config: plot.flow_config, unit_label: plot.unit_label });
+                comboOrder.push({ hp_label: plot.hp_label, flow_config: plot.flow_config, unit_label: plot.unit_label,
+                                  climate: plot.climate || '', application: plot.application || '',
+                                  mean_source: plot.mean_source || 'parent' });
             }
         });
         comboOrder.sort((a, b) => {
@@ -814,7 +832,11 @@
             const fb = (b.flow_config || '').toLowerCase();
             if (fa === 'fixed' && fb !== 'fixed') return -1;
             if (fa !== 'fixed' && fb === 'fixed') return 1;
-            return fa.localeCompare(fb);
+            if (fa !== fb) return fa.localeCompare(fb);
+            const sa = `${a.climate}|${a.application}`;
+            const sb = `${b.climate}|${b.application}`;
+            if (sa !== sb) return sa.localeCompare(sb);
+            return (a.mean_source || '').localeCompare(b.mean_source || '');
         });
         const numColumns = comboOrder.length;
         
@@ -826,12 +848,13 @@
         // Group plots by configuration for bulk download
         const plotsByConfig = {};
         plots.forEach(plot => {
-            const configKey = `HP${plot.hp_label}_${plot.flow_config}`;
+            const configKey = `HP${plot.hp_label}_${plot.flow_config}_${plot.climate || ''}_${plot.application || ''}_${plot.mean_source || 'parent'}`;
             if (!plotsByConfig[configKey]) {
                 plotsByConfig[configKey] = {
                     hp_label: plot.hp_label,
                     unit_label: plot.unit_label,
                     flow_config: plot.flow_config,
+                    mean_source: plot.mean_source || 'parent',
                     plots: []
                 };
             }
@@ -848,7 +871,7 @@
             const paramPlots = plotsByParam[param];
             const plotByCombo = {};
             paramPlots.forEach(p => {
-                const key = `${p.hp_label}|${p.flow_config}`;
+                const key = `${p.hp_label}|${p.flow_config}|${p.climate || ''}|${p.application || ''}|${p.mean_source || 'parent'}`;
                 plotByCombo[key] = p;
             });
             
@@ -868,7 +891,7 @@
             
             // One cell per combo in canonical order so side-by-side figures are same parameter
             comboOrder.forEach(combo => {
-                const key = `${combo.hp_label}|${combo.flow_config}`;
+                const key = `${combo.hp_label}|${combo.flow_config}|${combo.climate}|${combo.application}|${combo.mean_source}`;
                 const plot = plotByCombo[key];
                 
                 const plotItem = document.createElement('div');
@@ -876,7 +899,8 @@
                 plotItem.style.minWidth = '0';
                 
                 const flowPart = combo.flow_config ? ` (${combo.flow_config})` : '';
-                const title = `${combo.unit_label || combo.hp_label}${flowPart}`;
+                const sourcePart = combo.mean_source === 'evaluation' ? ' — evaluation' : '';
+                const title = `${combo.unit_label || combo.hp_label}${flowPart}${sourcePart}`;
                 const paramTitle = toTitleCase(param);
                 const downloadTitle = `${paramTitle} - ${title}`;
                 
@@ -930,7 +954,7 @@
         
         Object.keys(plotsByConfig).sort().forEach(configKey => {
             const config = plotsByConfig[configKey];
-            const configTitle = `${config.unit_label || config.hp_label}${config.flow_config ? ' (' + config.flow_config + ')' : ''}`;
+            const configTitle = `${config.unit_label || config.hp_label}${config.flow_config ? ' (' + config.flow_config + ')' : ''}${config.mean_source === 'evaluation' ? ' — evaluation' : ''}`;
             const btn = document.createElement('button');
             btn.className = 'btn btn-outline-primary btn-sm';
             btn.innerHTML = `<i class="fas fa-download"></i> Download All ${configTitle} (${config.plots.length})`;
@@ -1045,7 +1069,7 @@
         config.plots.forEach((plot, idx) => {
             setTimeout(() => {
                 const paramTitle = toTitleCase(plot.y_parameter || 'Unknown');
-                const title = `${paramTitle} - HP${plot.hp_label} (${plot.flow_config})`;
+                const title = `${paramTitle} - HP${plot.hp_label} (${plot.flow_config})${plot.mean_source === 'evaluation' ? ' evaluation' : ''}`;
                 const filename = `${title.replace(/[^a-z0-9]/gi, '_')}.png`;
                 
                 const link = document.createElement('a');
@@ -1082,7 +1106,7 @@
         window.allGeneratedPlots.forEach((plot, idx) => {
             setTimeout(() => {
                 const paramTitle = toTitleCase(plot.y_parameter || 'Unknown');
-                const title = `${paramTitle} - HP${plot.hp_label} (${plot.flow_config})`;
+                const title = `${paramTitle} - HP${plot.hp_label} (${plot.flow_config})${plot.mean_source === 'evaluation' ? ' evaluation' : ''}`;
                 const filename = `${title.replace(/[^a-z0-9]/gi, '_')}.png`;
                 
                 const link = document.createElement('a');

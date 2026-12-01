@@ -37,18 +37,71 @@
               <td><code>{{ p.profile_id }}</code></td>
               <td>{{ p.unit_type }}</td>
               <td>{{ p.buh_power_cap_kw if p.buh_power_cap_kw is not none else '—' }}</td>
-              <td>{{ p.pdesign_kw if p.pdesign_kw is not none else '—' }}</td>
+              {# Heating per application: MT is the single pdesign_kw / flow_type /
+                 flow_set_value / dp_set_bar, LT and HT their own keys. A profile
+                 with MT only prints as before (no LT / MT / HT labels). #}
+              {% set heat_apps = [
+                   ('LT', 'pdesign_lt_kw', 'flow_type_lt', 'flow_set_lt', 'dp_set_lt_bar'),
+                   ('MT', 'pdesign_kw', 'flow_type', 'flow_set_value', 'dp_set_bar'),
+                   ('HT', 'pdesign_ht_kw', 'flow_type_ht', 'flow_set_ht', 'dp_set_ht_bar')] %}
+              {% set pbits = [] %}{% set fbits = [] %}{% set dbits = [] %}
+              {% set other_app = namespace(p=false, f=false, d=false) %}
+              {% for app, cap_key, type_key, flow_key, dp_key in heat_apps %}
+                {% set cap = p.get(cap_key) %}
+                {% if cap is not none and cap != '' %}
+                  {% set _ = pbits.append((app, cap)) %}{% if app != 'MT' %}{% set other_app.p = true %}{% endif %}
+                {% endif %}
+                {% set ftype = p.get(type_key) %}{% set fval = p.get(flow_key) %}
+                {% if ftype and fval is not none and fval != '' %}
+                  {% set _ = fbits.append((app, ftype ~ ' ' ~ fval)) %}{% if app != 'MT' %}{% set other_app.f = true %}{% endif %}
+                {% endif %}
+                {% set dp = p.get(dp_key) %}
+                {% if dp is not none and dp != '' %}
+                  {% set _ = dbits.append((app, dp)) %}{% if app != 'MT' %}{% set other_app.d = true %}{% endif %}
+                {% endif %}
+              {% endfor %}
               <td>
-                {% if p.flow_type and p.flow_set_value is not none %}
-                  {{ p.flow_type }} {{ p.flow_set_value }}
+                {% if not pbits %}—
+                {% elif not other_app.p %}{{ pbits[0][1] }}
+                {% else %}{% for app, v in pbits %}{{ app }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}
+                {% endif %}
+              </td>
+              <td>
+                {% if fbits and not other_app.f %}
+                  {{ fbits[0][1] }}
+                {% elif fbits %}
+                  {{ p.flow_mode or '—' }}, {% for app, v in fbits %}{{ app }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}
                 {% else %}
                   {{ p.flow_mode or '—' }}
                 {% endif %}
-                {% if p.get('dp_set_bar') is not none %}
-                  <br><small class="text-muted" title="Sink pressure-difference set (dp_set_bar), bar">|Δp| {{ p.dp_set_bar }} bar</small>
+                {% if dbits and not other_app.d %}
+                  <br><small class="text-muted" title="Sink pressure-difference set (dp_set_bar), bar">|Δp| {{ dbits[0][1] }} bar</small>
+                {% elif dbits %}
+                  <br><small class="text-muted" title="Sink pressure-difference set per application (dp_set_lt_bar, dp_set_bar, dp_set_ht_bar), bar">|Δp| {% for app, v in dbits %}{{ app }} {{ v }}{% if not loop.last %}, {% endif %}{% endfor %} bar</small>
                 {% endif %}
-                {% if p.unit_type == 'water_water' and p.get('dp_source_set_bar') is not none %}
-                  <br><small class="text-muted" title="Source pressure-difference set (dp_source_set_bar), bar">|Δp| source {{ p.dp_source_set_bar }} bar</small>
+                {% if p.unit_type == 'water_water' %}
+                  {# Source per application: MT is the single source_flow_type /
+                     source_flow_set_value / dp_source_set_bar, LT and HT their own
+                     keys. A profile with the single source flow only prints it
+                     with no LT / MT / HT label. #}
+                  {% set src_apps = [
+                       ('LT', 'source_flow_type_lt', 'source_flow_set_lt', 'dp_source_lt_bar'),
+                       ('MT', 'source_flow_type', 'source_flow_set_value', 'dp_source_set_bar'),
+                       ('HT', 'source_flow_type_ht', 'source_flow_set_ht', 'dp_source_ht_bar')] %}
+                  {% set sfbits = [] %}{% set sbits = [] %}
+                  {% set src_other = namespace(f=false) %}
+                  {% for app, type_key, flow_key, dp_key in src_apps %}
+                    {% set stype = p.get(type_key) %}{% set sval = p.get(flow_key) %}
+                    {% if stype and sval is not none and sval != '' %}
+                      {% set _ = sfbits.append((app, stype ~ ' ' ~ sval)) %}{% if app != 'MT' %}{% set src_other.f = true %}{% endif %}
+                    {% endif %}
+                    {% set v = p.get(dp_key) %}
+                    {% if v is not none and v != '' %}{% set _ = sbits.append(app ~ ' ' ~ v) %}{% endif %}
+                  {% endfor %}
+                  <br><small class="text-muted" title="Source flow (source_flow_mode; LT source_flow_type_lt / source_flow_set_lt, MT source_flow_type / source_flow_set_value, HT source_flow_type_ht / source_flow_set_ht)">source {{ p.source_flow_mode or '—' }}{% if sfbits and not src_other.f %}, {{ sfbits[0][1] }}{% else %}{% for app, v in sfbits %}, {{ app }} {{ v }}{% endfor %}{% endif %}</small>
+                  {% if sbits %}
+                  <br><small class="text-muted" title="Source pressure-difference set per application (dp_source_lt_bar, dp_source_set_bar, dp_source_ht_bar), bar">|Δp| source {{ sbits|join(', ') }} bar</small>
+                  {% endif %}
                 {% endif %}
               </td>
               <td>
@@ -57,13 +110,20 @@
                   {% if p.get('pdesignc_kw') is not none %}{% set _ = cbits.append(p.pdesignc_kw ~ ' kW') %}{% endif %}
                   {% if p.cooling_flow_mode == 'fixed' and p.cooling_flow_type and p.get('cooling_flow_set_value') is not none %}
                     {% set _ = cbits.append(p.cooling_flow_type ~ ' ' ~ p.cooling_flow_set_value) %}
+                  {% elif p.cooling_flow_mode == 'per_test' %}
+                    {% set _ = cbits.append('per test' ~ ((' (' ~ p.cooling_flow_type ~ ' ' ~ p.cooling_flow_set_value ~ ')') if p.cooling_flow_type and p.get('cooling_flow_set_value') is not none else '')) %}
                   {% elif p.cooling_flow_mode == 'variable' %}
                     {% set _ = cbits.append('variable') %}
                   {% endif %}
                   {{ cbits | join(', ') if cbits else '—' }}
-                  {% if p.cooling_flow_mode == 'fixed' and p.get('dp_cooling_set_bar') is not none %}
-                    <br><small class="text-muted" title="Cooling sink pressure-difference set (dp_cooling_set_bar), bar">|Δp| {{ p.dp_cooling_set_bar }} bar</small>
+                  {% if p.cooling_flow_mode in ('fixed', 'per_test') and p.get('dp_cooling_set_bar') is not none %}
+                    <br><small class="text-muted" title="LT cooling sink pressure-difference set (dp_cooling_set_bar), bar">|Δp| {{ p.dp_cooling_set_bar }} bar</small>
                   {% endif %}
+                  {% set hbits = [] %}
+                  {% if p.get('pdesignc_18_kw') is not none %}{% set _ = hbits.append(p.pdesignc_18_kw ~ ' kW') %}{% endif %}
+                  {% if p.cooling_flow_mode in ('fixed', 'per_test') and p.get('cooling_flow_type_ht') and p.get('cooling_flow_set_18') is not none %}{% set _ = hbits.append(p.cooling_flow_type_ht ~ ' ' ~ p.cooling_flow_set_18) %}{% endif %}
+                  {% if p.cooling_flow_mode in ('fixed', 'per_test') and p.get('dp_cooling_ht_bar') is not none %}{% set _ = hbits.append('|Δp| ' ~ p.dp_cooling_ht_bar ~ ' bar') %}{% endif %}
+                  {% if hbits %}<br><small class="text-muted" title="HT cooling, 18 °C outlet (pdesignc_18_kw, cooling_flow_type_ht, cooling_flow_set_18, dp_cooling_ht_bar)">HT: {{ hbits | join(', ') }}</small>{% endif %}
                 {% else %}
                   —
                 {% endif %}
@@ -113,11 +173,11 @@
         <div class="form-row">
           <div class="form-group col-md-4">
             <label>profile_id</label>
-            <input class="form-control" name="profile_id" required>
+            <input class="form-control" name="profile_id" required placeholder="HPT_RRT1">
           </div>
           <div class="form-group col-md-4">
             <label>display_name</label>
-            <input class="form-control" name="display_name">
+            <input class="form-control" name="display_name" placeholder="RRT1, air-to-water">
           </div>
           <div class="form-group col-md-4">
             <label>unit_type</label>
@@ -133,88 +193,188 @@
             <label>buh_power_cap_kw</label>
             <input class="form-control" name="buh_power_cap_kw" type="number" step="any">
           </div>
-          <div class="form-group col-md-3">
-            <label>pdesign_kw</label>
-            <input class="form-control" name="pdesign_kw" type="number" step="any">
-          </div>
-          <div class="form-group col-md-3">
-            <label>flow_type</label>
-            <select class="form-control" name="flow_type">
-              <option value="">(none / variable)</option>
-              <option value="volume">volume</option>
-              <option value="mass">mass</option>
-            </select>
-          </div>
-          <div class="form-group col-md-3">
-            <label id="flowSetLabel" data-key="flow_set_value">flow_set_value</label>
-            <input class="form-control" name="flow_set_value" type="number" step="any">
-          </div>
-          <div class="form-group col-md-3">
-            <label title="Sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Read on heating and hybrid rows with flow_mode fixed only; a cooling row uses dp_cooling_set_bar. Empty = no pressure check.">Pressure difference set bar (dp_set_bar)</label>
-            <input class="form-control" name="dp_set_bar" type="number" step="any" min="0">
-          </div>
         </div>
-        <div class="form-row" id="sourceFlowRow" style="display:none">
-          <div class="form-group col-md-3">
-            <label>source_flow_mode</label>
-            <select class="form-control" name="source_flow_mode">
-              <option value="">(not set)</option>
-              <option value="fixed">fixed</option>
-              <option value="variable">variable</option>
-            </select>
+        <fieldset class="border p-2 mb-3" id="heatingBlock">
+          <legend class="w-auto px-2 h6 mb-0">Heating</legend>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label>flow_mode</label>
+              <select class="form-control" name="flow_mode">
+                <option value="per_test">per_test</option>
+                <option value="variable">variable</option>
+                <option value="fixed">fixed</option>
+                <option value="not_set">not set</option>
+              </select>
+              <small class="form-text text-muted">One setting for the unit. not set scores neither flow, nor pressure, nor the variable mean-water check.</small>
+            </div>
+            <div class="form-group col-md-4">
+              <label>default_climate, used when the file does not name one</label>
+              <select class="form-control" name="default_climate">
+                <option value="">(set per test)</option>
+                <option value="Average">Average</option>
+                <option value="Warmer">Warmer</option>
+                <option value="Colder">Colder</option>
+              </select>
+            </div>
+            <div class="form-group col-md-4">
+              <label>default_application, used when the file does not name one</label>
+              <select class="form-control" name="default_application">
+                <option value="">(set per test)</option>
+                <option value="LT">LT</option>
+                <option value="MT">MT</option>
+                <option value="HT">HT</option>
+              </select>
+            </div>
           </div>
-          <div class="form-group col-md-3">
-            <label>source_flow_type</label>
-            <select class="form-control" name="source_flow_type">
-              <option value="">(none)</option>
-              <option value="volume">volume</option>
-              <option value="mass">mass</option>
-            </select>
+          <div class="form-row" id="heatingAppRow">
+            {# MT is the single pdesign_kw / flow_type / flow_set_value / dp_set_bar. #}
+            {% for app, cap_key, type_key, flow_key, dp_key in [
+                 ('LT', 'pdesign_lt_kw', 'flow_type_lt', 'flow_set_lt', 'dp_set_lt_bar'),
+                 ('MT', 'pdesign_kw', 'flow_type', 'flow_set_value', 'dp_set_bar'),
+                 ('HT', 'pdesign_ht_kw', 'flow_type_ht', 'flow_set_ht', 'dp_set_ht_bar')] %}
+            <div class="col-md-4 heating-app-col" data-app="{{ app }}">
+              <h6 class="mb-2">{{ app }}</h6>
+              <div class="form-group">
+                <label>Capacity, kW ({{ cap_key }})</label>
+                <input class="form-control" name="{{ cap_key }}" type="number" step="any">
+              </div>
+              <div class="form-group">
+                <label>Flow type ({{ type_key }})</label>
+                <select class="form-control" name="{{ type_key }}">
+                  <option value="">(none)</option>
+                  <option value="volume">volume</option>
+                  <option value="mass">mass</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label id="flowSet{{ app|capitalize }}Label">{{ flow_key }}</label>
+                <input class="form-control" name="{{ flow_key }}" type="number" step="any">
+                <small class="form-text text-muted computed-flow-line" data-computed-for="{{ flow_key }}"></small>
+              </div>
+              <div class="form-group">
+                <label title="Sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Scored only on a {{ app }} heating or hybrid row with flow_mode fixed, or per_test with a row treated as fixed. Empty = no pressure check for {{ app }}.">Pressure difference, bar ({{ dp_key }})</label>
+                <input class="form-control" name="{{ dp_key }}" type="number" step="any" min="0">
+              </div>
+            </div>
+            {% endfor %}
+            <div class="col-12">
+              <small class="form-text text-muted mt-0 mb-2" id="heatingFallbackNote">Each column is read only for rows of that application. An empty LT or HT box means that LT or HT check is not scored. MT, and a row with no application, uses the MT boxes (pdesign_kw, flow_type, flow_set_value, dp_set_bar); an empty MT box means that MT check is not scored. A mass flow is computed only for a column whose own type is mass, whose own flow box is empty and whose own capacity is filled (capacity × 1000 / (4183 × ΔT) kg/s, ΔT LT 5 K / MT 8 K / HT 10 K); it is shown under the box and never saved. A volume flow is never computed. Pressure is scored only with flow_mode fixed, or per_test on a row treated as fixed.</small>
+            </div>
           </div>
-          <div class="form-group col-md-3">
-            <label id="sourceFlowSetLabel" data-key="source_flow_set_value">source_flow_set_value</label>
-            <input class="form-control" name="source_flow_set_value" type="number" step="any">
+        </fieldset>
+        <fieldset class="border p-2 mb-3" id="sourceFlowRow" style="display:none">
+          <legend class="w-auto px-2 h6 mb-0">Source (water-to-water)</legend>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label>source_flow_mode</label>
+              <select class="form-control" name="source_flow_mode">
+                <option value="">(not set)</option>
+                <option value="fixed">fixed</option>
+                <option value="variable">variable</option>
+              </select>
+            </div>
+            <div class="form-group col-md-8">
+              <label>Source inlet (heating)</label>
+              <p class="form-control-plaintext small mb-0" id="sourceInfo"></p>
+            </div>
           </div>
-          <div class="form-group col-md-3">
-            <label title="Source pressure-difference set in bar, the same unit as the stored column Pressure difference_source (sign removed per sample when compared). Typed in bar and used as typed. Water-to-water only; open only when source_flow_mode is fixed. Empty = no source pressure check.">Source pressure difference set bar (dp_source_set_bar)</label>
-            <input class="form-control" name="dp_source_set_bar" type="number" step="any" min="0">
+          <div class="form-row" id="sourceAppRow">
+            {# MT is the single source_flow_type / source_flow_set_value / dp_source_set_bar. #}
+            {% for app, type_key, flow_key, dp_key in [
+                 ('LT', 'source_flow_type_lt', 'source_flow_set_lt', 'dp_source_lt_bar'),
+                 ('MT', 'source_flow_type', 'source_flow_set_value', 'dp_source_set_bar'),
+                 ('HT', 'source_flow_type_ht', 'source_flow_set_ht', 'dp_source_ht_bar')] %}
+            <div class="col-md-4 source-app-col" data-app="{{ app }}">
+              <h6 class="mb-2">{{ app }}</h6>
+              <div class="form-group">
+                <label>Source flow type ({{ type_key }})</label>
+                <select class="form-control" name="{{ type_key }}">
+                  <option value="">(none)</option>
+                  <option value="volume">volume</option>
+                  <option value="mass">mass</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label id="sourceFlowSet{{ app|capitalize }}Label">{{ flow_key }}</label>
+                <input class="form-control" name="{{ flow_key }}" type="number" step="any">
+              </div>
+              <div class="form-group">
+                <label title="Source pressure-difference set in bar, the same unit as the stored column Pressure difference_source (sign removed per sample when compared). Typed in bar and used as typed. Open only when source_flow_mode is fixed. Empty = no source pressure check for {{ app }}.">Source pressure difference, bar ({{ dp_key }})</label>
+                <input class="form-control" name="{{ dp_key }}" type="number" step="any" min="0">
+              </div>
+            </div>
+            {% endfor %}
+            <div class="col-12">
+              <small class="form-text text-muted mt-0 mb-2" id="sourceFallbackNote">Each column is read only for rows of that application. An empty LT or HT box is not scored. MT, and a row with no application, uses the MT box (source_flow_type, source_flow_set_value, dp_source_set_bar); an empty MT box is not scored. Nothing is calculated.</small>
+            </div>
           </div>
-          <div class="form-group col-md-3">
-            <label>Source (heating)</label>
-            <p class="form-control-plaintext small mb-0" id="sourceInfo"></p>
-          </div>
-        </div>
+        </fieldset>
         <div class="form-row" id="coolingDesignRow" style="display:none">
-          <div class="form-group col-md-3">
-            <label>Cooling design capacity (pdesignc_kw)</label>
-            <input class="form-control" name="pdesignc_kw" type="number" step="any">
-          </div>
-          <div class="form-group col-md-3">
+          <div class="form-group col-md-4">
             <label>Cooling flow mode (cooling_flow_mode)</label>
             <select class="form-control" name="cooling_flow_mode">
               <option value="">(not set)</option>
               <option value="fixed">fixed</option>
               <option value="variable">variable</option>
+              <option value="per_test">per_test</option>
             </select>
+            <small class="form-text text-muted">One mode for both cooling columns. per test follows this row's flow label; variable skips the flow check; fixed or blank uses the typed flow.</small>
           </div>
-          <div class="form-group col-md-3">
-            <label>Cooling flow type (cooling_flow_type)</label>
-            <select class="form-control" name="cooling_flow_type">
-              <option value="">(none)</option>
-              <option value="volume">volume</option>
-              <option value="mass">mass</option>
-            </select>
+          <div class="col-12"></div>
+          <!-- LT = fan coil (ecodesign_cooling_fan_coil). Keys unchanged. -->
+          <div class="col-md-4 cooling-app-col" data-app="LT">
+            <h6 class="mb-2">LT</h6>
+            <div class="form-group">
+              <label>Capacity, kW (pdesignc_kw)</label>
+              <input class="form-control" name="pdesignc_kw" type="number" step="any">
+            </div>
+            <div class="form-group">
+              <label>Flow type (cooling_flow_type)</label>
+              <select class="form-control" name="cooling_flow_type">
+                <option value="">(none)</option>
+                <option value="volume">volume</option>
+                <option value="mass">mass</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label id="coolingFlowSetLabel" data-key="cooling_flow_set_value">Flow (cooling_flow_set_value)</label>
+              <input class="form-control" name="cooling_flow_set_value" type="number" step="any">
+              <small class="form-text text-muted computed-flow-line" data-computed-for="cooling_flow_set_value"></small>
+            </div>
+            <div class="form-group">
+              <label title="LT cooling sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Open only when cooling_flow_mode is fixed or per_test (a per_test row is checked only when its flow label is not var / variable). Fan-coil cooling rows only; heating and hybrid rows use their own sets. Empty = no LT cooling pressure check.">Pressure difference, bar (dp_cooling_set_bar)</label>
+              <input class="form-control" name="dp_cooling_set_bar" type="number" step="any" min="0">
+            </div>
+            <small class="form-text text-muted mt-0 mb-2">LT is fan coil: outlet 7 °C at outdoor 35 °C, then 8.5, 10 and 11.5 °C.</small>
           </div>
-          <div class="form-group col-md-3">
-            <label id="coolingFlowSetLabel" data-key="cooling_flow_set_value">Cooling flow (cooling_flow_set_value)</label>
-            <input class="form-control" name="cooling_flow_set_value" type="number" step="any">
-          </div>
-          <div class="form-group col-md-3">
-            <label title="Cooling sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Open only when cooling_flow_mode is fixed. Cooling rows only; heating and hybrid rows use dp_set_bar. Empty = no cooling pressure check.">Cooling pressure difference set bar (dp_cooling_set_bar)</label>
-            <input class="form-control" name="dp_cooling_set_bar" type="number" step="any" min="0">
+          <!-- HT = 18 °C outlet (ecodesign_cooling_18). Never reads the LT keys. -->
+          <div class="col-md-4 cooling-app-col" data-app="HT">
+            <h6 class="mb-2">HT</h6>
+            <div class="form-group">
+              <label>Capacity, kW (pdesignc_18_kw)</label>
+              <input class="form-control" name="pdesignc_18_kw" type="number" step="any">
+            </div>
+            <div class="form-group">
+              <label>Flow type (cooling_flow_type_ht)</label>
+              <select class="form-control" name="cooling_flow_type_ht">
+                <option value="">(none)</option>
+                <option value="volume">volume</option>
+                <option value="mass">mass</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label id="coolingFlowSet18Label">Flow (cooling_flow_set_18)</label>
+              <input class="form-control" name="cooling_flow_set_18" type="number" step="any">
+              <small class="form-text text-muted computed-flow-line" data-computed-for="cooling_flow_set_18"></small>
+            </div>
+            <div class="form-group">
+              <label title="HT cooling sink pressure-difference set in bar, the same unit as the stored column Pressure difference. Typed in bar and used as typed. Open only when cooling_flow_mode is fixed or per_test. 18 °C outlet cooling rows only. Empty = no HT cooling pressure check; the LT set is not used.">Pressure difference, bar (dp_cooling_ht_bar)</label>
+              <input class="form-control" name="dp_cooling_ht_bar" type="number" step="any" min="0">
+            </div>
+            <small class="form-text text-muted mt-0 mb-2">HT is an outlet of 18 °C, letter A only, outdoor 35 °C.</small>
           </div>
           <div class="col-12">
-            <small class="form-text text-muted mt-0 mb-2">Cooling design capacity and cooling flow are typed here and stored on the profile. They are not calculated from each other and not scored.</small>
+            <small class="form-text text-muted mt-0 mb-2">Each column is read only for cooling rows of that set. An empty HT capacity, type, flow or pressure is no setpoint and does not use the LT box. With the cooling flow fixed (or per_test, for a row not labelled var), a mass flow is computed for a column only when its own type is mass, its own flow box is empty and its own capacity is filled (kg/s at ΔT 5 K); it is shown under the box and never saved. A volume box is never computed. A typed flow always wins.</small>
           </div>
         </div>
         <div class="form-row" id="hybridSwitchRow" style="display:none">
@@ -280,41 +440,6 @@
           </div>
           <div class="col-12">
             <small class="form-text text-muted mt-0 mb-2">Water-to-water source pump: corrects electric power only, never capacity. Not set means no source correction.</small>
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group col-md-3">
-            <label>default_climate</label>
-            <select class="form-control" name="default_climate">
-              <option value="">(set per test)</option>
-              <option value="Average">Average</option>
-              <option value="Warmer">Warmer</option>
-              <option value="Colder">Colder</option>
-            </select>
-          </div>
-          <div class="form-group col-md-3">
-            <label>default_application</label>
-            <select class="form-control" name="default_application">
-              <option value="">(set per test)</option>
-              <option value="LT">LT</option>
-              <option value="MT">MT</option>
-              <option value="HT">HT</option>
-            </select>
-          </div>
-          <div class="form-group col-md-3">
-            <label>flow_mode</label>
-            <select class="form-control" name="flow_mode">
-              <option value="per_test">per_test</option>
-              <option value="variable">variable</option>
-              <option value="fixed">fixed</option>
-            </select>
-          </div>
-          <div class="form-group col-md-3">
-            <label>wb_rule</label>
-            <select class="form-control" name="wb_rule">
-              <option value="db_minus_1k">db_minus_1k</option>
-              <option value="none">none</option>
-            </select>
           </div>
         </div>
         <div class="form-row">
@@ -421,29 +546,66 @@
 <script type="application/json" id="condIdJson">{{ default_condition_set_id | tojson }}</script>
 <script>
 (function () {
+  // Heating LT / MT / HT. MT is the single pdesign_kw / flow_type /
+  // flow_set_value / dp_set_bar, loaded and saved as they are.
+  const HEAT_PDESIGN_KEYS = ['pdesign_lt_kw', 'pdesign_kw', 'pdesign_ht_kw'];
+  const HEAT_FLOW_KEYS = ['flow_set_lt', 'flow_set_value', 'flow_set_ht'];
+  const HEAT_TYPE_KEYS = ['flow_type_lt', 'flow_type', 'flow_type_ht'];
+  const HEAT_DP_KEYS = ['dp_set_lt_bar', 'dp_set_bar', 'dp_set_ht_bar'];
+  // Water-to-water source LT / MT / HT. MT is the single source_flow_type /
+  // source_flow_set_value / dp_source_set_bar, loaded and saved as they are
+  // (sent while fixed, even when cleared). An LT / HT key empty in the file and
+  // still empty on save is omitted.
+  const SOURCE_FLOW_KEYS = ['source_flow_set_lt', 'source_flow_set_value', 'source_flow_set_ht'];
+  const SOURCE_TYPE_KEYS = ['source_flow_type_lt', 'source_flow_type', 'source_flow_type_ht'];
+  const SOURCE_DP_KEYS = ['dp_source_lt_bar', 'dp_source_set_bar', 'dp_source_ht_bar'];
+  const SOURCE_COLUMN_KEYS = SOURCE_TYPE_KEYS.concat(SOURCE_FLOW_KEYS, SOURCE_DP_KEYS);
+  const MT_SOURCE_KEYS = ['source_flow_type', 'source_flow_set_value', 'dp_source_set_bar'];
+  let srcEmptyInFile = [];
+  const COOL_18_KEYS = ['pdesignc_18_kw', 'cooling_flow_set_18'];
+  const APP_KEYS = HEAT_PDESIGN_KEYS.concat(HEAT_FLOW_KEYS, HEAT_DP_KEYS, SOURCE_FLOW_KEYS, COOL_18_KEYS);
+  // Heating pressure: scored with flow_mode fixed, or per_test on a row treated as fixed.
+  const HEAT_DP_OPEN_MODES = ['fixed', 'per_test'];
+  const isEmpty = v => v == null || (typeof v === 'string' && v.trim() === '');
+  // LT / HT heating keys that were empty in the file. Such a box still empty on
+  // save is omitted, so saving adds no key. A cleared stored value is sent empty.
+  // The MT keys are always sent (while open), empty or not.
+  const MT_HEAT_KEYS = ['pdesign_kw', 'flow_type', 'flow_set_value', 'dp_set_bar'];
+  const HEAT_COLUMN_KEYS = HEAT_PDESIGN_KEYS.concat(HEAT_TYPE_KEYS, HEAT_FLOW_KEYS, HEAT_DP_KEYS)
+    .filter(k => !MT_HEAT_KEYS.includes(k));
+  let heatEmptyInFile = [];
+  // HT cooling column (18 °C outlet). A key empty in the file and still empty on
+  // save is omitted, so saving an LT-only profile adds no HT key.
+  const COOL_HT_KEYS = ['pdesignc_18_kw', 'cooling_flow_type_ht', 'cooling_flow_set_18', 'dp_cooling_ht_bar'];
+  let coolHtEmptyInFile = [];
+
   function fillForm(p, entryCount) {
     const f = document.getElementById('profileForm');
     f.profile_id.value = p.profile_id || '';
     f.display_name.value = p.display_name || '';
     f.unit_type.value = p.unit_type || 'air_water';
     f.buh_power_cap_kw.value = (p.buh_power_cap_kw != null) ? p.buh_power_cap_kw : '';
-    f.pdesign_kw.value = (p.pdesign_kw != null) ? p.pdesign_kw : '';
-    f.flow_type.value = p.flow_type || '';
-    f.flow_set_value.value = (p.flow_set_value != null) ? p.flow_set_value : '';
-    // Bar only.
-    f.dp_set_bar.value = (p.dp_set_bar != null) ? p.dp_set_bar : '';
-    f.dp_source_set_bar.value = (p.dp_source_set_bar != null) ? p.dp_source_set_bar : '';
     f.default_climate.value = p.default_climate || '';
     f.default_application.value = p.default_application || '';
     f.flow_mode.value = p.flow_mode || 'per_test';
     f.source_flow_mode.value = p.source_flow_mode || '';
-    f.source_flow_type.value = p.source_flow_type || '';
-    f.source_flow_set_value.value = (p.source_flow_set_value != null) ? p.source_flow_set_value : '';
     f.pdesignc_kw.value = (p.pdesignc_kw != null) ? p.pdesignc_kw : '';
     f.cooling_flow_mode.value = p.cooling_flow_mode || '';
     f.cooling_flow_type.value = p.cooling_flow_type || '';
     f.cooling_flow_set_value.value = (p.cooling_flow_set_value != null) ? p.cooling_flow_set_value : '';
     f.dp_cooling_set_bar.value = (p.dp_cooling_set_bar != null) ? p.dp_cooling_set_bar : '';
+    // HT cooling: only its own keys; an empty one stays an empty box (no LT value).
+    f.cooling_flow_type_ht.value = p.cooling_flow_type_ht || '';
+    f.dp_cooling_ht_bar.value = (p.dp_cooling_ht_bar != null) ? p.dp_cooling_ht_bar : '';
+    coolHtEmptyInFile = COOL_HT_KEYS.filter(k => isEmpty(p[k]));
+    // Typed per application; an empty key stays an empty box.
+    APP_KEYS.forEach(k => { f[k].value = (p[k] != null) ? p[k] : ''; });
+    HEAT_TYPE_KEYS.forEach(k => { f[k].value = String(p[k] || '').trim().toLowerCase(); });
+    heatEmptyInFile = HEAT_COLUMN_KEYS.filter(k => isEmpty(p[k]));
+    // Source columns: each box its own key; an empty key stays an empty box.
+    SOURCE_TYPE_KEYS.forEach(k => { f[k].value = String(p[k] || '').trim().toLowerCase(); });
+    SOURCE_DP_KEYS.forEach(k => { f[k].value = (p[k] != null) ? p[k] : ''; });
+    srcEmptyInFile = SOURCE_COLUMN_KEYS.filter(k => !MT_SOURCE_KEYS.includes(k) && isEmpty(p[k]));
     f.t_hp_on_c.value = (p.t_hp_on_c != null) ? p.t_hp_on_c : '';
     f.t_fb_off_c.value = (p.t_fb_off_c != null) ? p.t_fb_off_c : '';
     ['', 'source_'].forEach(pre => {
@@ -451,7 +613,6 @@
       f[pre + 'pump_type'].value = p[pre + 'pump_type'] || '';
       f[pre + 'pump_ie'].value = (p[pre + 'pump_ie'] != null) ? p[pre + 'pump_ie'] : '';
     });
-    f.wb_rule.value = p.wb_rule || 'db_minus_1k';
     f.owner.value = p.owner || '';
     f.filename_patterns.value = (p.filename_patterns || []).join(',');
     f.hp_id_aliases.value = (p.hp_id_aliases || []).join(',');
@@ -465,6 +626,35 @@
     updatePumpRows();
     updateHybridSwitchRow();
     updateFlowUnitLabels();
+    updateDpSetField();
+    updateComputedFlowLines();
+  }
+
+  // Computed flow lines: read-only text under an empty flow box whose own
+  // capacity box is filled. Read back from the server, never an input, never saved.
+  const COMPUTED_FLOW_SOURCES = ['unit_type', 'flow_mode',
+    'flow_type_lt', 'flow_type', 'flow_type_ht', 'flow_set_lt', 'flow_set_value', 'flow_set_ht', 'pdesign_lt_kw', 'pdesign_kw', 'pdesign_ht_kw',
+    'cooling_flow_mode', 'cooling_flow_type', 'cooling_flow_set_value', 'cooling_flow_set_18',
+    'pdesignc_kw', 'pdesignc_18_kw', 'cooling_flow_type_ht'];
+  let computedFlowSeq = 0;
+  async function updateComputedFlowLines() {
+    const f = document.getElementById('profileForm');
+    const lineEls = document.querySelectorAll('.computed-flow-line');
+    const seq = ++computedFlowSeq;
+    const body = {};
+    COMPUTED_FLOW_SOURCES.forEach(k => { body[k] = f[k].value; });
+    let lines = {};
+    try {
+      const resp = await fetch('/api/profiles/computed_flow_preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await resp.json();
+      if (seq !== computedFlowSeq) return;
+      if (data.success) lines = data.lines || {};
+    } catch (e) { if (seq !== computedFlowSeq) return; }
+    lineEls.forEach(el => { el.textContent = lines[el.dataset.computedFor] || ''; });
   }
 
   // Hybrid switch temperatures: shown only for unit_type hybrid_air_water. The
@@ -489,8 +679,7 @@
           t_hp_on_c: f.t_hp_on_c.value,
           t_fb_off_c: f.t_fb_off_c.value,
           default_climate: f.default_climate.value,
-          default_application: f.default_application.value,
-          wb_rule: f.wb_rule.value
+          default_application: f.default_application.value
         })
       });
       const data = await resp.json();
@@ -533,27 +722,32 @@
     };
   }
 
-  // Pressure sets: only a fixed-flow row is checked. The heating set is open when
-  // the heating flow_mode is fixed; the cooling set (air-to-water) when the cooling
-  // flow mode is fixed.
+  // Cooling flow modes that keep the typed cooling flow and pressure set: fixed,
+  // and per_test (a row whose flow label is not var / variable uses them).
+  const COOL_FLOW_OPEN_MODES = ['fixed', 'per_test'];
+
+  // Pressure sets: only a fixed-flow row is checked. The heating sets (one per
+  // application) are open when the heating flow_mode is fixed or per_test; the
+  // cooling set (air-to-water) when the cooling flow mode is fixed or per_test.
   function updateDpSetField() {
     const f = document.getElementById('profileForm');
-    const coolFixed = f.unit_type.value === 'air_water' && f.cooling_flow_mode.value === 'fixed';
-    f.dp_set_bar.disabled = f.flow_mode.value !== 'fixed';
-    f.dp_cooling_set_bar.disabled = !coolFixed;
+    const coolOpen = f.unit_type.value === 'air_water'
+      && COOL_FLOW_OPEN_MODES.includes(f.cooling_flow_mode.value);
+    const heatOpen = HEAT_DP_OPEN_MODES.includes(f.flow_mode.value);
+    HEAT_DP_KEYS.forEach(k => { f[k].disabled = !heatOpen; });
+    f.dp_cooling_set_bar.disabled = !coolOpen;
+    f.dp_cooling_ht_bar.disabled = !coolOpen;
   }
 
   // Flow-set labels name the unit of the number: m³/h for volume, kg/s for mass.
   // With no type chosen the label says the unit follows the type.
   function updateFlowUnitLabels() {
     const f = document.getElementById('profileForm');
-    [['flowSetLabel', 'flow_type', 'flow_set_value'],
-     ['sourceFlowSetLabel', 'source_flow_type', 'source_flow_set_value'],
-     ['coolingFlowSetLabel', 'cooling_flow_type', 'cooling_flow_set_value']].forEach(([id, typeKey, key]) => {
+    [['coolingFlowSetLabel', 'cooling_flow_type', 'cooling_flow_set_value']].forEach(([id, typeKey, key]) => {
       const el = document.getElementById(id);
       if (!el) return;
       const t = f[typeKey].value;
-      const prefix = (id === 'coolingFlowSetLabel') ? 'Cooling flow (' + key + ')' : key;
+      const prefix = (id === 'coolingFlowSetLabel') ? 'Flow (' + key + ')' : key;
       if (t === 'volume') {
         el.textContent = prefix + ', m³/h';
       } else if (t === 'mass') {
@@ -562,6 +756,21 @@
         el.textContent = prefix + ', unit follows the type (volume m³/h, mass kg/s)';
       }
     });
+    // Heating and source: each column's flow follows that column's own type;
+    // the HT cooling flow follows the HT type.
+    [['flowSetLtLabel', 'flow_type_lt', 'flow_set_lt'],
+     ['flowSetMtLabel', 'flow_type', 'flow_set_value'],
+     ['flowSetHtLabel', 'flow_type_ht', 'flow_set_ht'],
+     ['sourceFlowSetLtLabel', 'source_flow_type_lt', 'source_flow_set_lt'],
+     ['sourceFlowSetMtLabel', 'source_flow_type', 'source_flow_set_value'],
+     ['sourceFlowSetHtLabel', 'source_flow_type_ht', 'source_flow_set_ht'],
+     ['coolingFlowSet18Label', 'cooling_flow_type_ht', 'cooling_flow_set_18']].forEach(([id, typeKey, key]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const t = f[typeKey].value;
+      const prefix = (id === 'coolingFlowSet18Label') ? 'Flow (' + key + ')' : key;
+      el.textContent = prefix + (t === 'volume' ? ', m³/h' : t === 'mass' ? ', kg/s' : '');
+    });
   }
 
   // Air-to-water cooling design: shown only for unit_type air_water. Stored, not scored.
@@ -569,9 +778,11 @@
     const f = document.getElementById('profileForm');
     const isAW = f.unit_type.value === 'air_water';
     document.getElementById('coolingDesignRow').style.display = isAW ? '' : 'none';
-    const fixed = f.cooling_flow_mode.value === 'fixed';
-    f.cooling_flow_type.disabled = !fixed;
-    f.cooling_flow_set_value.disabled = !fixed;
+    const open = COOL_FLOW_OPEN_MODES.includes(f.cooling_flow_mode.value);
+    f.cooling_flow_type.disabled = !open;
+    f.cooling_flow_set_value.disabled = !open;
+    f.cooling_flow_set_18.disabled = !open;
+    f.cooling_flow_type_ht.disabled = !open;
     updateDpSetField();
   }
 
@@ -595,19 +806,21 @@
     }
     document.getElementById('sourceInfo').textContent = bits.join('; ');
     const fixed = f.source_flow_mode.value === 'fixed';
-    f.source_flow_type.disabled = !fixed;
-    f.source_flow_set_value.disabled = !fixed;
-    f.dp_source_set_bar.disabled = !fixed;
+    SOURCE_COLUMN_KEYS.forEach(k => { f[k].disabled = !fixed; });
   }
 
   function resetProfileForm() {
     const f = document.getElementById('profileForm');
     f.reset();
+    heatEmptyInFile = [];
+    coolHtEmptyInFile = [];
+    srcEmptyInFile = [];
     updateSourceFlowRow();
     updateCoolingDesignRow();
     updateFlowUnitLabels();
     updatePumpRows();
     updateHybridSwitchRow();
+    updateComputedFlowLines();
     f.original_profile_id.value = '';
     f.original_destination.value = '';
     f.original_entry_count.value = '0';
@@ -630,19 +843,24 @@
   profileFormEl.unit_type.addEventListener('change', updateCoolingDesignRow);
   profileFormEl.cooling_flow_mode.addEventListener('change', updateCoolingDesignRow);
   profileFormEl.flow_mode.addEventListener('change', updateDpSetField);
-  ['flow_type', 'source_flow_type', 'cooling_flow_type']
+  HEAT_TYPE_KEYS.concat(SOURCE_TYPE_KEYS, ['cooling_flow_type', 'cooling_flow_type_ht'])
     .forEach(name => profileFormEl[name].addEventListener('change', updateFlowUnitLabels));
   ['unit_type', 'pump_arrangement', 'pump_type', 'source_pump_arrangement', 'source_pump_type']
     .forEach(name => profileFormEl[name].addEventListener('change', updatePumpRows));
-  ['unit_type', 'default_climate', 'default_application', 'wb_rule']
+  ['unit_type', 'default_climate', 'default_application']
     .forEach(name => profileFormEl[name].addEventListener('change', updateHybridSwitchRow));
   ['t_hp_on_c', 't_fb_off_c']
     .forEach(name => profileFormEl[name].addEventListener('input', updateHybridSwitchRow));
+  COMPUTED_FLOW_SOURCES.forEach(name => {
+    const el = profileFormEl[name];
+    el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', updateComputedFlowLines);
+  });
   updateSourceFlowRow();
   updateCoolingDesignRow();
   updatePumpRows();
   updateHybridSwitchRow();
   updateFlowUnitLabels();
+  updateComputedFlowLines();
 
   document.getElementById('profileForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -671,9 +889,6 @@
       display_name: f.display_name.value.trim(),
       unit_type: f.unit_type.value,
       buh_power_cap_kw: f.buh_power_cap_kw.value,
-      pdesign_kw: f.pdesign_kw.value,
-      flow_type: f.flow_type.value,
-      flow_set_value: f.flow_set_value.value,
       default_climate: f.default_climate.value || null,
       default_application: f.default_application.value || null,
       filename_patterns: f.filename_patterns.value,
@@ -681,39 +896,65 @@
       notes: f.notes.value,
       destination: f.destination.value,
       flow_mode: f.flow_mode.value || 'per_test',
-      wb_rule: f.wb_rule.value || 'db_minus_1k',
       owner: f.owner.value.trim() || (f.destination.value === 'shared' ? 'HPT' : 'local'),
       original_profile_id: oldId || null,
       original_destination: (f.original_destination.value || f.destination.value),
       update_entries: updateEntries
     };
-    // Pressure set: a number or empty (empty removes it). Not sent while the field
-    // is closed, so switching to variable flow does not erase a stored set.
-    if (!f.dp_set_bar.disabled) {
-      payload.dp_set_bar = f.dp_set_bar.value.trim();
-    }
+    // Heating, typed per application; an empty box is sent empty and stays
+    // empty. Capacity, flow type and flow are sent in every flow mode. MT is
+    // pdesign_kw / flow_type / flow_set_value / dp_set_bar, sent even when cleared.
+    HEAT_PDESIGN_KEYS.forEach(k => { payload[k] = f[k].value; });
+    HEAT_TYPE_KEYS.forEach(k => { payload[k] = f[k].value; });
+    HEAT_FLOW_KEYS.forEach(k => { payload[k] = f[k].value; });
+    // Pressure sets: a number or empty (empty removes it). Not sent while closed
+    // (variable, not set), so switching mode does not erase a stored set.
+    HEAT_DP_KEYS.forEach(k => { if (!f[k].disabled) payload[k] = f[k].value.trim(); });
+    // An LT / HT box empty in the file and still empty is omitted: saving adds no key.
+    heatEmptyInFile.forEach(k => { if (String(f[k].value).trim() === '') delete payload[k]; });
     // Other unit types omit the source keys so a save does not clear them.
     if (f.unit_type.value === 'water_water') {
       const srcFixed = f.source_flow_mode.value === 'fixed';
       payload.source_flow_mode = f.source_flow_mode.value;
-      payload.source_flow_type = srcFixed ? f.source_flow_type.value : '';
-      payload.source_flow_set_value = srcFixed ? f.source_flow_set_value.value : '';
-      // Source pressure-difference set, bar: sent only while the source flow is
-      // fixed, so switching to variable does not erase a stored set.
-      if (srcFixed) {
-        payload.dp_source_set_bar = f.dp_source_set_bar.value.trim();
+      // Source columns (type, flow, pressure): sent only while the source flow is
+      // fixed. Variable or not set omits them, so the server leaves the stored
+      // keys as they are; readers ignore them unless the mode is fixed. The MT
+      // keys (source_flow_type / source_flow_set_value / dp_source_set_bar) are
+      // sent while fixed even when cleared.
+      if (srcFixed) SOURCE_COLUMN_KEYS.forEach(k => { payload[k] = String(f[k].value).trim(); });
+      // An LT / HT box empty in the file and still empty is omitted: saving adds
+      // no key. A stored value the user cleared is still sent empty.
+      srcEmptyInFile.forEach(k => { if (k in payload && String(payload[k]).trim() === '') delete payload[k]; });
+      // A source flow number needs a type in its own column.
+      for (let i = 0; i < SOURCE_FLOW_KEYS.length; i++) {
+        const flow = String(f[SOURCE_FLOW_KEYS[i]].value).trim();
+        const type = String(f[SOURCE_TYPE_KEYS[i]].value).trim();
+        if (srcFixed && flow !== '' && type === '') {
+          document.getElementById('profileMsg').textContent =
+            'Choose volume or mass for the ' + ['LT', 'MT', 'HT'][i] + ' source flow';
+          return;
+        }
       }
     }
     // Other unit types omit the cooling keys so a save does not clear them.
     if (f.unit_type.value === 'air_water') {
-      const coolFixed = f.cooling_flow_mode.value === 'fixed';
+      // fixed and per_test send the typed cooling flows and pressure set;
+      // variable and (not set) send them empty, which clears them.
+      const coolOpen = COOL_FLOW_OPEN_MODES.includes(f.cooling_flow_mode.value);
       payload.pdesignc_kw = f.pdesignc_kw.value;
       payload.cooling_flow_mode = f.cooling_flow_mode.value;
-      payload.cooling_flow_type = coolFixed ? f.cooling_flow_type.value : '';
-      payload.cooling_flow_set_value = coolFixed ? f.cooling_flow_set_value.value : '';
-      // Cooling pressure-difference set, bar: a positive number or empty (empty
-      // removes it). A cooling flow that is not fixed removes it, like the flow value.
-      payload.dp_cooling_set_bar = coolFixed ? f.dp_cooling_set_bar.value.trim() : '';
+      payload.cooling_flow_type = coolOpen ? f.cooling_flow_type.value : '';
+      payload.cooling_flow_set_value = coolOpen ? f.cooling_flow_set_value.value : '';
+      // HT column (18 °C outlet): only its own boxes, never an LT value.
+      payload.pdesignc_18_kw = f.pdesignc_18_kw.value;
+      payload.cooling_flow_type_ht = coolOpen ? f.cooling_flow_type_ht.value : '';
+      payload.cooling_flow_set_18 = coolOpen ? f.cooling_flow_set_18.value : '';
+      // Cooling pressure-difference sets, bar: a positive number or empty (empty
+      // removes it). Variable or (not set) removes them, like the flow value.
+      payload.dp_cooling_set_bar = coolOpen ? f.dp_cooling_set_bar.value.trim() : '';
+      payload.dp_cooling_ht_bar = coolOpen ? f.dp_cooling_ht_bar.value.trim() : '';
+      // An HT key empty in the file and still empty is omitted: saving adds no key.
+      coolHtEmptyInFile.forEach(k => { if (String(payload[k] || '').trim() === '') delete payload[k]; });
     }
     // Other unit types omit the hybrid switch keys so a save does not clear them.
     if (f.unit_type.value === 'hybrid_air_water') {

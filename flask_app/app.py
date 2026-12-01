@@ -828,6 +828,29 @@ def session_note_inserted_rowids(rowids) -> None:
     session['last_inserted_rowids'] = prev
 
 
+def session_forget_inserted_rowids(rowids) -> None:
+    """Drop rowids (e.g. deleted rows) from the remembered review-new-entries list."""
+    drop = set()
+    for x in rowids or []:
+        try:
+            drop.add(int(x))
+        except (TypeError, ValueError):
+            continue
+    if not drop:
+        return
+    prev = list(session.get('last_inserted_rowids') or [])
+    kept = []
+    for r in prev:
+        try:
+            if int(r) in drop:
+                continue
+        except (TypeError, ValueError):
+            pass
+        kept.append(r)
+    if len(kept) != len(prev):
+        session['last_inserted_rowids'] = kept
+
+
 def _profile_picker_items():
     """Compact profile list for Cycle Extract / review-new-entries pickers."""
     items = []
@@ -1116,8 +1139,8 @@ def infer_metadata_from_filename(file_name: str) -> dict:
         # defaults
         'cop_dataset': 'YES',
         'scatter_dataset': 'YES',
-        'indicator': 'Pelec',
-        'notes': 'drop',
+        'indicator': '',
+        'notes': '',
         'dpfix': None,
         # derived-calculation enabler
         'dev_test_condition': test_cond,
@@ -2244,7 +2267,8 @@ def _ratio_of_means(q, p):
     return float(q) / float(p)
 
 
-def process_file(file_name, data_set, start_time, end_time):
+def process_file(file_name, data_set, start_time, end_time, climate=None, application=None,
+                 condition_set_id=None, row_known=False):
     """Process a single Excel file and return filtered DataFrame"""
     file_path = os.path.join(config['data_dir'], file_name)
     print(f"Looking for file: {file_path}")
@@ -2365,8 +2389,10 @@ def process_file(file_name, data_set, start_time, end_time):
                 print(f"Available time range in first sheet: {df['time_elapsed'].min()} to {df['time_elapsed'].max()}")
             return None
             
-        # Add T_supply_set based on file name
-        df_filtered['T_supply_set'] = config['t_supply_set_mapping'].get(extract_letter(file_name), None)
+        # Add T_supply_set based on file name (and the row's climate / application when known)
+        df_filtered['T_supply_set'] = _virtual_buh_supply_set(
+            file_name, climate=climate, application=application,
+            condition_set_id=condition_set_id, row_known=row_known)
 
         # Re-evaluate has_buh on the filtered window (cycle may be all-zero even if file is not)
         if 'Electrical power input BUH' in df_filtered.columns:
@@ -3435,11 +3461,18 @@ def delete_data():
         data_set = request.form['data_set']
         
         conn = get_db_connection()
+        deleted_rowids = [
+            r[0] for r in conn.execute(
+                'SELECT rowid FROM results WHERE file_name = ? AND data_set = ?',
+                (file_name, data_set)
+            ).fetchall()
+        ]
         conn.execute('DELETE FROM results WHERE file_name = ? AND data_set = ?',
                     (file_name, data_set))
         conn.commit()
         conn.close()
-        
+        session_forget_inserted_rowids(deleted_rowids)
+
         flash('Data deleted successfully!', 'success')
     except Exception as e:
         flash(f'Error deleting data: {str(e)}', 'error')
@@ -3617,25 +3650,34 @@ def bulk_delete_data():
         
         conn = get_db_connection()
         deleted_count = 0
-        
+        deleted_rowids = []
+
         for i, (file_name, data_set) in enumerate(zip(file_names, data_sets)):
             if i < len(row_ids) and row_ids[i] not in (None, '', 'undefined'):
                 try:
                     rid = int(row_ids[i])
                     cur = conn.execute('DELETE FROM results WHERE rowid = ?', (rid,))
                     deleted_count += cur.rowcount
+                    deleted_rowids.append(rid)
                     continue
                 except (ValueError, TypeError):
                     pass
+            deleted_rowids.extend(
+                r[0] for r in conn.execute(
+                    'SELECT rowid FROM results WHERE file_name = ? AND data_set = ?',
+                    (file_name, data_set)
+                ).fetchall()
+            )
             conn.execute(
                 'DELETE FROM results WHERE file_name = ? AND data_set = ?',
                 (file_name, data_set)
             )
             deleted_count += 1
-        
+
         conn.commit()
         conn.close()
-        
+        session_forget_inserted_rowids(deleted_rowids)
+
         flash(f'✅ Successfully deleted {deleted_count} record(s)!', 'success')
     except Exception as e:
         flash(f'❌ Error deleting data: {str(e)}', 'danger')
@@ -6431,6 +6473,12 @@ def api_new_entries_preview():
         finally:
             conn.close()
 
+        # Forget remembered rowids whose rows no longer exist (deleted, never confirmed).
+        found = {int(dict(r)['rowid']) for r in rows}
+        missing = [r for r in rowids if int(r) not in found]
+        if missing:
+            session_forget_inserted_rowids(missing)
+
         entries = []
         for r in rows:
             d = dict(r)
@@ -6450,6 +6498,11 @@ def api_new_entries_preview():
             )
             merged['profile_id'] = (profile or {}).get('profile_id') or stored_pid or None
             merged['profile_resolve_reason'] = reason
+            # A cooling file (stamped from its duty column) may pick fan coil or
+            # 18 °C in the review row; a heating file gets no choice.
+            stored_cs = str(d.get('condition_set_id') or '').strip() or None
+            merged['condition_set_id'] = stored_cs
+            merged['is_cooling'] = unit_config.is_cooling_condition_set(stored_cs)
 
             entries.append({
                 'rowid': int(d['rowid']),
@@ -6525,6 +6578,22 @@ def api_apply_new_entries_metadata():
             for entry in entries:
                 rowid = int(entry.get('rowid'))
                 values = entry.get('values') or {}
+                values.pop('is_cooling', None)
+
+                # Cooling choice (fan coil / 18 °C): only a row already on a
+                # cooling set may switch, and only between the two cooling ids.
+                # A heating row keeps its heating set; nothing is inferred here.
+                if values.get('condition_set_id'):
+                    stored_row = cur.execute(
+                        "SELECT condition_set_id FROM results WHERE rowid = ?", (rowid,)
+                    ).fetchone()
+                    stored_now = str(stored_row[0] or '').strip() if stored_row else ''
+                    wanted = str(values.get('condition_set_id') or '').strip()
+                    if not (unit_config.is_cooling_condition_set(stored_now)
+                            and wanted in unit_config.COOLING_CONDITION_SET_IDS):
+                        values.pop('condition_set_id', None)
+                    else:
+                        values['condition_set_id'] = wanted
 
                 # If user set test_cond, keep dev_test_condition in sync unless explicitly provided
                 if 'test_cond' in values and 'dev_test_condition' not in values:
@@ -7697,11 +7766,31 @@ def _entry_climate_application(entry_dict):
     )
 
 
+def _entry_application(entry_dict, file_name=None, hp_id=None):
+    """The row's application (LT / MT / HT), resolved like its setpoints, or None.
+
+    Row value, then profile default, then condition-set default. Used to pick a
+    profile's typed per-application capacity / flow; an empty one uses the
+    single value, so the answer only matters when such a field is filled.
+    """
+    entry_dict = dict(entry_dict or {})
+    if file_name is not None and not entry_dict.get('file_name'):
+        entry_dict['file_name'] = file_name
+    if hp_id is not None and entry_dict.get('hp_id') in (None, ''):
+        entry_dict['hp_id'] = hp_id
+    try:
+        return _entry_climate_application(entry_dict)[1]
+    except Exception:
+        return None
+
+
 def _entry_is_variable_flow(entry_dict, flow_config=None):
     """True when the test was run with variable water flow.
 
-    Profile flow_mode wins when it is 'variable' or 'fixed'. Per-entry
-    flow_config (var / std / fixed) is used only for 'per_test' units.
+    Profile flow_mode wins when it is 'variable', 'fixed' or 'not_set'. Per-entry
+    flow_config (var / std / fixed) is used only for 'per_test' units (an empty
+    flow_mode is per_test). 'not_set' is not variable flow, whatever the row
+    label: it also skips the flow and pressure checks (``_entry_heating_flow_not_set``).
     Needed because the ecodesign Table 3 mean temperature may only be held
     by varying the flow (or raising Tsup when flow is variable).
     """
@@ -7714,11 +7803,34 @@ def _entry_is_variable_flow(entry_dict, flow_config=None):
     mode = str((profile or {}).get('flow_mode') or '').strip().lower()
     if mode == 'variable':
         return True
-    if mode == 'fixed':
+    if mode in ('fixed', HEATING_FLOW_NOT_SET):
         return False
     fc = flow_config if flow_config is not None else entry_dict.get('flow_config')
     fc = str(fc or '').strip().lower()
     return fc in ('var', 'variable')
+
+
+# Heating flow_mode 'not_set': no flow, no pressure difference and no
+# variable-flow mean-water check, whatever the row's var / fixed label.
+HEATING_FLOW_NOT_SET = 'not_set'
+HEATING_FLOW_NOT_SET_REASON = 'heating flow mode not set — flow % is not scored'
+HEATING_FLOW_NOT_SET_DP_REASON = 'heating flow mode not set — pressure % is not scored'
+HEATING_FLOW_NOT_SET_TMEAN_REASON = 'heating flow mode not set — the mean water temperature is not scored'
+
+
+def _entry_heating_flow_not_set(entry_dict):
+    """True when the row's profile has the heating flow_mode 'not_set'.
+
+    An empty flow_mode is per_test, never not_set. Cooling rows are decided by
+    the cooling mode; callers check this for heating rows only.
+    """
+    entry_dict = entry_dict or {}
+    profile, _ = unit_config.resolve_profile(
+        file_name=entry_dict.get('file_name'),
+        hp_id=entry_dict.get('hp_id'),
+        profile_id=entry_dict.get('profile_id'),
+    )
+    return str((profile or {}).get('flow_mode') or '').strip().lower() == HEATING_FLOW_NOT_SET
 
 
 # Pressure difference, sink ('dp') and water-to-water source ('dps'). Both
@@ -7729,6 +7841,7 @@ DP_SOURCE_COLUMN = 'Pressure difference_source'
 DP_COLUMNS = {'dp': DP_SINK_COLUMN, 'dps': DP_SOURCE_COLUMN}
 DP_NO_SOURCE_SET = 'no source pressure-difference set for this unit'
 DP_NO_COOLING_SET = 'no cooling pressure-difference set for this unit (dp_cooling_set_bar)'
+DP_NO_COOLING_HT_SET = 'no HT cooling pressure-difference set for this unit (dp_cooling_ht_bar)'
 DP_NOT_WATER_WATER = 'not a water-to-water unit — there is no source pressure difference'
 
 
@@ -7751,26 +7864,40 @@ def _entry_dp_set_bar(entry):
     Both sets are bar, the unit of the stored column ``Pressure difference``.
     A heating or hybrid row uses ``dp_set_bar``, read only when ``flow_mode`` is
     fixed; it never reads the cooling set. A cooling row uses
-    ``dp_cooling_set_bar``, read only when ``cooling_flow_mode`` is fixed; it
-    never reads ``dp_set_bar``. A variable-flow row and a row with no set are
+    ``dp_cooling_set_bar``, read only when ``cooling_flow_mode`` is fixed, or
+    per_test with the row's own ``flow_config`` treated as fixed
+    (``unit_config.cooling_row_flow_mode``); it never reads ``dp_set_bar``. A
+    row on ecodesign_cooling_18 (HT) reads ``dp_cooling_ht_bar`` only; empty
+    means no check, never the LT ``dp_cooling_set_bar``. A variable-flow row and a row with no set are
     n/a with the reason. ``results.dpfix`` is not consulted.
     """
     entry = entry or {}
     profile = _entry_profile_or_none(entry)
     if _entry_is_cooling(entry):
-        mode = str((profile or {}).get('cooling_flow_mode') or '').strip().lower()
+        mode = unit_config.cooling_row_flow_mode(profile, entry.get('flow_config'))
         if mode == 'variable':
             return None, 'variable-flow test — pressure % is not scored'
         if mode != 'fixed':
             return None, 'no fixed cooling flow — pressure % is not scored'
+        if unit_config.is_cooling_18_condition_set(entry.get('condition_set_id')):
+            set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_COOLING_HT_SET_KEY)
+            return (set_bar, '') if set_bar is not None else (None, DP_NO_COOLING_HT_SET)
         set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_COOLING_SET_KEY)
         if set_bar is None:
             return None, DP_NO_COOLING_SET
         return set_bar, ''
     if _entry_is_variable_flow(entry):
         return None, 'variable-flow test — pressure % is not scored'
-    set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_SET_KEY)
+    if _entry_heating_flow_not_set(entry):
+        return None, HEATING_FLOW_NOT_SET_DP_REASON
+    # Only the row's application: LT / HT read dp_set_<app>_bar alone; MT and a
+    # row with no application read dp_set_bar alone.
+    application = _entry_application(entry)
+    set_bar = unit_config.resolve_heating_dp_set_bar(profile, application)
     if set_bar is None:
+        if unit_config.heating_app_own_only(profile, application):
+            return None, (f'no pressure-difference set for '
+                          f'{unit_config.heating_application(application)} on this unit')
         return None, 'no pressure-difference set for this unit'
     return set_bar, ''
 
@@ -7779,8 +7906,11 @@ def _entry_dp_source_set_bar(entry):
     """``(set_bar or None, reason)`` for the source pressure-difference check.
 
     Water-to-water only, and only when the profile's ``source_flow_mode`` is
-    fixed. The set is ``dp_source_set_bar``, in bar, the unit of the stored
-    column ``Pressure difference_source``.
+    fixed. The set is in bar, the unit of the stored column
+    ``Pressure difference_source``, read through
+    ``unit_config.resolve_source_dp_set_bar``: an LT / HT row reads only
+    ``dp_source_<app>_bar`` (empty = no check); MT and no application read
+    only ``dp_source_set_bar``.
     """
     profile = _entry_profile_or_none(entry)
     if str((profile or {}).get('unit_type') or '').strip() != 'water_water':
@@ -7790,8 +7920,12 @@ def _entry_dp_source_set_bar(entry):
         return None, 'variable source flow — source pressure % is not scored'
     if mode != 'fixed':
         return None, 'no fixed source flow — source pressure % is not scored'
-    set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_SOURCE_SET_KEY)
+    application = _entry_application(entry)
+    set_bar = unit_config.resolve_source_dp_set_bar(profile, application)
     if set_bar is None:
+        if unit_config.heating_app_own_only(profile, application):
+            return None, (f'no source pressure-difference set for '
+                          f'{unit_config.heating_application(application)} on this unit')
         return None, DP_NO_SOURCE_SET
     return set_bar, ''
 
@@ -7832,9 +7966,11 @@ def _entry_source_inlet_set(entry):
 
 
 # Water-to-water source FLOW (Table 4, liquid heat source, volume (mass) flow,
-# footnote d: fixed source flow only). The set is the profile's
-# source_flow_set_value, read through ``unit_config.resolve_source_flow``:
-# water_water only, fixed source_flow_mode only. Volume reads the sheet column
+# footnote d: fixed source flow only). The set is the profile's per-application
+# source_flow_type_<app> / source_flow_set_<app> (LT / HT own only; MT, else the
+# old source_flow_type / source_flow_set_value), read through
+# ``unit_config.resolve_source_flow``: water_water only, fixed
+# source_flow_mode only. Never computed. Volume reads the sheet column
 # ``volume flow_source`` (m³/h), mass reads ``mass flow_source`` (kg/s). Never
 # the sink flow_set_value and never the sink columns. Heating and cooling rows
 # alike: Table 4's H or C cell covers cooling. Widths are the existing flow keys
@@ -7852,24 +7988,28 @@ def _entry_source_flow_set(entry):
     """``(flow_type or None, set or None, reason)`` for the source flow check.
 
     Water-to-water only, fixed ``source_flow_mode`` only, with a type
-    (``volume`` / ``mass``) and a positive ``source_flow_set_value``. Heating
+    (``volume`` / ``mass``) and a positive set for the row's application
+    (see ``unit_config.resolve_source_flow``). Heating
     and cooling rows alike. Never reads the sink ``flow_type`` /
     ``flow_set_value``; profile only, no sheet.
     """
     profile = _entry_profile_or_none(entry)
     if str((profile or {}).get('unit_type') or '').strip().lower() != 'water_water':
         return None, None, SFLOW_NOT_WATER_WATER
-    sf = unit_config.resolve_source_flow(profile)
+    sf = unit_config.resolve_source_flow(profile, application=_entry_application(entry))
     if sf.get('mode') == 'variable':
         return None, None, SFLOW_VARIABLE
     if sf.get('mode') != 'fixed':
         return None, None, SFLOW_NOT_FIXED
     ft = sf.get('flow_type')
-    if ft not in SFLOW_COLUMNS:
-        return None, None, SFLOW_NO_TYPE
     fv = _guideline_num(sf.get('flow_set_value'))
-    if fv is None or fv <= 0:
-        return None, None, SFLOW_NO_SET
+    if ft not in SFLOW_COLUMNS or fv is None or fv <= 0:
+        application = _entry_application(entry)
+        if unit_config.heating_app_own_only(profile, application):
+            app_name = unit_config.heating_application(application)
+            what = 'type' if ft not in SFLOW_COLUMNS else 'set'
+            return None, None, f'no source flow {what} for {app_name} on this unit'
+        return None, None, SFLOW_NO_TYPE if ft not in SFLOW_COLUMNS else SFLOW_NO_SET
     return ft, fv, ''
 
 
@@ -7945,6 +8085,11 @@ def _entry_applicable_checks(entry_dict, flow_config=None):
     context['entry_flow_mode'] = (
         'variable' if _entry_is_variable_flow(entry_dict, flow_config) else 'fixed'
     )
+    # Heating flow mode not set: neither the flow check (fixed) nor the mean-water
+    # check (variable) applies. A cooling row keeps what it had.
+    if (context['entry_flow_mode'] == 'fixed' and _entry_heating_flow_not_set(entry_dict)
+            and not _entry_is_cooling(entry_dict)):
+        context['entry_flow_mode'] = HEATING_FLOW_NOT_SET
     checks = (unit_config.load_checks() or {}).get('checks') or []
     if not checks:
         return set(_ALL_CHECK_IDS)
@@ -8191,11 +8336,19 @@ def normalize_hp_id(hp_id):
     s = _normalize_hp_id(hp_id)
     return s or None
 
-def get_pdesign_for_hp(hp_id, conn=None, file_name=None, profile_id=None):
-    """Return Pdesign (kW). Prefer unit profile; fall back to hp_design table."""
-    pdesign, reason = unit_config.resolve_pdesign(file_name=file_name, hp_id=hp_id, profile_id=profile_id)
+def get_pdesign_for_hp(hp_id, conn=None, file_name=None, profile_id=None, application=None):
+    """Return Pdesign (kW). Prefer unit profile; fall back to hp_design table.
+
+    ``application`` is the row's LT / MT / HT: LT / HT read only
+    pdesign_<app>_kw and never hp_design; MT uses pdesign_kw, else
+    hp_design (see unit_config.resolve_pdesign).
+    """
+    pdesign, reason = unit_config.resolve_pdesign(
+        file_name=file_name, hp_id=hp_id, profile_id=profile_id, application=application)
     if pdesign is not None:
         return pdesign
+    if str(reason).startswith(unit_config.PROFILE_APP_EMPTY):
+        return None
     if hp_id is None:
         return None
     s = str(hp_id).strip()
@@ -8217,11 +8370,20 @@ def get_pdesign_for_hp(hp_id, conn=None, file_name=None, profile_id=None):
         if close:
             conn.close()
 
-def get_flow_set_for_hp(hp_id, conn=None, file_name=None, profile_id=None):
-    """Return (flow_type, flow_set_value). Prefer unit profile; fall back to hp_design table."""
-    ft, fv, reason = unit_config.resolve_flow_set(file_name=file_name, hp_id=hp_id, profile_id=profile_id)
+def get_flow_set_for_hp(hp_id, conn=None, file_name=None, profile_id=None, application=None):
+    """Return (flow_type, flow_set_value). Prefer unit profile; fall back to hp_design table.
+
+    ``application`` is the row's LT / MT / HT: LT / HT read only their own
+    flow_type_<app> / flow_set_<app> and never hp_design; MT reads each MT key,
+    else flow_type / flow_set_value, else hp_design (see
+    unit_config.resolve_flow_set).
+    """
+    ft, fv, reason = unit_config.resolve_flow_set(
+        file_name=file_name, hp_id=hp_id, profile_id=profile_id, application=application)
     if ft and fv is not None:
         return ft, fv
+    if str(reason).startswith(unit_config.PROFILE_APP_EMPTY):
+        return None, None
     if hp_id is None:
         return None, None
     norm = normalize_hp_id(hp_id)
@@ -8269,7 +8431,8 @@ def get_all_hp_designs(conn=None):
         if close:
             conn.close()
 
-FLOW_MODES = ('per_test', 'fixed', 'variable')
+# Heating flow_mode. An empty one is per_test; not_set is stored as the word.
+FLOW_MODES = ('per_test', 'fixed', 'variable', 'not_set')
 
 
 def _unit_design_row_from_profile(profile, entry_count=0, fixed_entry_count=0):
@@ -12147,8 +12310,10 @@ def store_default_guideline_clocks_on_insert(cursor, df_window, rowid, file_name
     * guideline clocks already exist for this parent, or the analyst owns the
       transition time (``'manual'``) — a recalculate is a **skip**, never a
       rewrite. **Clear clocks** then Apply is how the analyst redoes them;
-      **Edit clocks** then **Save** may move D/S and H but keeps a saved, locked
-      equilibrium and evaluation where they are;
+      **Edit clocks** then **Save** may move D/S and H. A saved, locked
+      equilibrium and evaluation stay where they are only while they still lie
+      inside H. One that starts before H (the parent-start stamp on a window
+      that opens after a defrost termination) is rebuilt from the H start;
     * nothing usable came out of ``_build_guideline_clocks`` (no interior event,
       or the buffer swallows the window).
 
@@ -12298,7 +12463,9 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
     minutes of the cycle. ``lengths`` is the row's pair
     (``_guideline_lengths_for_row``). ``override['eq_saved']`` /
     ``override['eval_saved']`` are the saved spans: while locked they are kept
-    as stored instead of being rebuilt from ``lengths``.
+    as stored instead of being rebuilt from ``lengths``, but only while they
+    still lie inside H. A locked span that starts before H is the parent-start
+    stamp, not an analyst placement, and is rebuilt from the H start.
 
     Returns ``{'periods': [...], 'h_start', 'h_end', 'notes': [...]}``.
     """
@@ -12357,8 +12524,17 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
             spans.append((pre_type, cycle_start, ds1_end))
             h_start, h_end = ds1_end, drop
             spans.append((main_type, h_start, h_end))
-            if drop < cycle_end:
+            if drop < cycle_end - 1.0:
                 spans.append((pre_type, drop, cycle_end))
+            else:
+                # Interrupted window: it opened on a defrost termination and
+                # never reached the next one, so the transition sits at the
+                # cycle end. H runs to the end. Equilibrium still starts at
+                # h_start, not at the parent start.
+                notes.append(
+                    'No closing defrost inside this window — H runs to the cycle end, '
+                    'and equilibrium starts at the end of the opening buffer.'
+                )
 
     eq_win = None
     eval_win = None
@@ -12371,15 +12547,38 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
     elif h_start is not None:
         h_len = h_end - h_start
         # A saved equilibrium / evaluation stays at its stored times while it is
-        # locked: Save never moves them to a new length. Clear clocks, then
-        # Apply, is how a stored row takes this row's lengths.
+        # locked and still lies inside H: Save never moves it to a new length.
+        # A locked span that starts before H is rebuilt from the H start.
+        # Clear clocks, then Apply, is how a stored row takes this row's lengths.
         eq_saved = _guideline_saved_span(override.get('eq_saved'))
         eval_saved = _guideline_saved_span(override.get('eval_saved'))
+        eq_rebuilt = False
+
+        def _outside_h(span):
+            return span[0] < h_start - 1.0 or span[1] > h_end + 1.0
+
         if (not eq_locked) and override.get('eq_start') is not None and override.get('eq_end') is not None:
             eq_win = (_clamp(override['eq_start']), _clamp(override['eq_end']))
         elif eq_saved is not None:
             eq_win = (_clamp(eq_saved[0]), _clamp(eq_saved[1]))
-            if abs((eq_saved[1] - eq_saved[0]) - eq_s) > 1.0:
+            if _outside_h(eq_win):
+                # The lock keeps an analyst placement. A span that starts in
+                # the opening defrost is not one: it is the parent start, and
+                # equilibrium is the first eq_min of H.
+                notes.append(
+                    f'Saved equilibrium ({eq_win[0]:.0f}–{eq_win[1]:.0f} s) starts outside H '
+                    f'({h_start:.0f}–{h_end:.0f} s) and is rebuilt from the H start.'
+                )
+                eq_rebuilt = True
+                if eq_s > 0 and h_len + 1e-6 >= eq_s:
+                    eq_win = (h_start, h_start + eq_s)
+                else:
+                    eq_win = None
+                    notes.append(
+                        f'H is {h_len / 60.0:.0f} min, shorter than eq_min '
+                        f'({eq_s / 60.0:.0f} min) — no equilibrium, no evaluation.'
+                    )
+            elif abs((eq_saved[1] - eq_saved[0]) - eq_s) > 1.0:
                 notes.append(
                     f'Saved equilibrium ({(eq_saved[1] - eq_saved[0]) / 60.0:.0f} min) kept at its '
                     f'stored times; this row\'s length is {eq_s / 60.0:.0f} min. '
@@ -12398,7 +12597,29 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
             eval_win = (_clamp(override['eval_start']), _clamp(override['eval_end']))
         elif eval_saved is not None:
             eval_win = (_clamp(eval_saved[0]), _clamp(eval_saved[1]))
-            if abs((eval_saved[1] - eval_saved[0]) - eval_s) > 1.0:
+            # Rebuilt with the equilibrium when that equilibrium had started
+            # before H: the old evaluation is chained to the old equilibrium
+            # end and would otherwise overlap the new one.
+            chained_to_old = (
+                eq_rebuilt and eq_win is not None and eval_win[0] < eq_win[1] - 1.0
+            )
+            if _outside_h(eval_win) or chained_to_old:
+                notes.append(
+                    f'Saved evaluation ({eval_win[0]:.0f}–{eval_win[1]:.0f} s) followed an '
+                    f'equilibrium outside H and is rebuilt from the equilibrium end.'
+                )
+                if (eq_win is not None and eval_s > 0
+                        and eq_win[1] + eval_s <= h_end + 1e-6):
+                    eval_win = (eq_win[1], eq_win[1] + eval_s)
+                else:
+                    eval_win = None
+                    if eq_win is not None:
+                        notes.append(
+                            f'H is {h_len / 60.0:.0f} min, shorter than eq_min + eval_min '
+                            f'({(eq_s + eval_s) / 60.0:.0f} min) — evaluation omitted '
+                            f'(interrupted / transient).'
+                        )
+            elif abs((eval_saved[1] - eval_saved[0]) - eval_s) > 1.0:
                 notes.append(
                     f'Saved evaluation ({(eval_saved[1] - eval_saved[0]) / 60.0:.0f} min) kept at its '
                     f'stored times; this row\'s length is {eval_s / 60.0:.0f} min. '
@@ -13969,13 +14190,69 @@ def _guideline_kind_from_stored(period_types) -> str:
     return 'unknown'
 
 
-def _prepare_sheet_for_analysis(df_full, file_name):
+def _virtual_buh_supply_set(file_name, climate=None, application=None,
+                            condition_set_id=None, row_known=False):
+    """``T_supply_set`` of the virtual backup heater for this file's letter.
+
+    Without a row (``row_known`` False) this is the Average / MT outlet
+    (``t_supply_set_mapping``), as before. With a row, the outlet of the row's
+    own letter, climate and application, resolved like
+    ``_tsup_setpoint_from_entry`` (row, profile default, condition-set default).
+    An Average / MT row, or a cooling row, keeps the Average / MT outlet. A
+    slice with no outlet for the letter (e.g. LT F) gives None, not Average / MT.
+    """
+    letter = extract_letter(file_name)
+    default = config['t_supply_set_mapping'].get(letter, None)
+    if not row_known:
+        return default
+    entry = {
+        'file_name': file_name,
+        'climate': climate,
+        'application': application,
+        'condition_set_id': condition_set_id,
+    }
+    try:
+        if condition_set_id and unit_config.is_cooling_condition_set(condition_set_id):
+            return default
+        clim, app = _entry_climate_application(entry)
+        if (clim, app) == ('Average', 'MT'):
+            return default
+        # A slice with no outlet for this letter has no setpoint (none is invented).
+        return _tsup_setpoint_from_entry(entry, letter, file_name)
+    except Exception:
+        return default
+
+
+def _row_supply_set_kwargs(entry):
+    """``_prepare_sheet_for_analysis`` keywords for a known results row."""
+    entry = entry or {}
+
+    def _clean(v):
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        v = str(v).strip()
+        return v or None
+
+    return {
+        'climate': _clean(entry.get('climate')),
+        'application': _clean(entry.get('application')),
+        'condition_set_id': _clean(entry.get('condition_set_id')),
+        'row_known': True,
+    }
+
+
+def _prepare_sheet_for_analysis(df_full, file_name, climate=None, application=None,
+                                condition_set_id=None, row_known=False):
     """(prepared sheet, lab-corr flag, reason) for the analysis-time means path.
 
     ``process_file``'s preparation — derived mass flow, the BUH flag, the
     ``T_supply_set`` of the filename letter — applied once to a sheet that is
     already in memory, so several windows of one file share it. The frame is
     copied because the Excel cache hands out a shared dataframe.
+
+    ``T_supply_set`` is the Average / MT outlet unless the caller passes the
+    row (``row_known`` with its climate, application and condition_set_id);
+    then it is that row's own outlet (``_virtual_buh_supply_set``).
 
     The sheet is returned only when it carries everything the analysis-time
     block needs; otherwise it comes back as ``None`` with a reason that names
@@ -13994,7 +14271,9 @@ def _prepare_sheet_for_analysis(df_full, file_name):
     else:
         buh = pd.to_numeric(df['Electrical power input BUH'], errors='coerce')
         df['has_buh'] = not (buh.notna().all() and len(buh) > 0 and (buh == 0).all())
-    df['T_supply_set'] = config['t_supply_set_mapping'].get(extract_letter(file_name), None)
+    df['T_supply_set'] = _virtual_buh_supply_set(
+        file_name, climate=climate, application=application,
+        condition_set_id=condition_set_id, row_known=row_known)
 
     # The measured capacity is the cooling column on a cooling sheet.
     cap_col = uncorr_capacity_column(df)
@@ -14204,7 +14483,7 @@ COOLING_FLOW_NOT_SET = 'no fixed cooling flow is stored on the profile — flow 
 
 
 def _entry_is_cooling(entry):
-    """True when the row's condition set is the fan-coil cooling set."""
+    """True when the row's condition set is a cooling set (fan coil or 18 °C)."""
     return unit_config.is_cooling_condition_set((entry or {}).get('condition_set_id'))
 
 
@@ -14226,7 +14505,9 @@ def _cooling_setpoints(condition_set_id, test_condition):
     if not unit_config.is_cooling_condition_set(condition_set_id):
         return None, None
     cs = unit_config.get_condition_set(condition_set_id)
-    if cs.get('id') != unit_config.COOLING_CONDITION_SET_ID:
+    # The row's own cooling set (fan coil or 18 °C). A letter that set does not
+    # list gives (None, None); the 18 °C set never borrows fan-coil letters.
+    if cs.get('id') not in unit_config.COOLING_CONDITION_SET_IDS:
         # The cooling set is missing from the file: get_condition_set fell back
         # to another set, whose letters must not be read for a cooling row.
         return None, None
@@ -14244,12 +14525,8 @@ def _entry_cooling_setpoints(entry, test_condition=None):
     return _cooling_setpoints(entry.get('condition_set_id'), tc)
 
 
-def _entry_cooling_design(entry, file_name=None, hp_id=None):
-    """``resolve_cooling_design`` of the row's profile (all None when unresolved).
-
-    The one place app.py reads the profile's cooling keys: the cooling flow and
-    the design cooling capacity behind the cooling load both come from here.
-    """
+def _entry_flow_profile(entry, file_name=None, hp_id=None):
+    """The row's unit profile (None when unresolved), read for the flow sets."""
     entry = entry or {}
     try:
         profile, _ = unit_config.resolve_profile(
@@ -14259,30 +14536,131 @@ def _entry_cooling_design(entry, file_name=None, hp_id=None):
         )
     except Exception:
         profile = None
-    return unit_config.resolve_cooling_design(profile)
+    return profile
 
 
-def _entry_cooling_flow_set(entry, file_name=None, hp_id=None):
-    """``(flow_type, flow_set_value, reason)`` a cooling row's flow is compared with.
+def _entry_row_flow_config(entry, flow_config=None):
+    """The row's own flow label: ``flow_config`` when given, else the entry's."""
+    return flow_config if flow_config is not None else (entry or {}).get('flow_config')
 
-    Only the profile's cooling flow (``resolve_cooling_design``): mode ``fixed``,
-    type ``mass`` / ``volume`` and a number > 0. Otherwise ``(None, None, why)``.
-    Never the heating ``flow_set_value``, never ``hp_design`` and never the
-    heating ``flow_mode`` — one profile may be variable-flow heating and
-    fixed-flow cooling, or the other way round. Call only for a cooling row.
+
+def _entry_cooling_design(entry, file_name=None, hp_id=None, flow_config=None):
+    """``resolve_cooling_design`` of the row's profile (all None when unresolved).
+
+    The one place app.py reads the profile's cooling keys: the cooling flow and
+    the design cooling capacity behind the cooling load both come from here.
+    A per_test cooling mode reads the row's own ``flow_config`` (never the
+    heating flow_mode); a fixed or variable cooling mode ignores it.
     """
-    design = _entry_cooling_design(entry, file_name=file_name, hp_id=hp_id)
+    entry = entry or {}
+    profile = _entry_flow_profile(entry, file_name=file_name, hp_id=hp_id)
+    # A row on ecodesign_cooling_18 reads the 18 °C capacity and flow only.
+    return unit_config.resolve_cooling_design(profile, entry.get('condition_set_id'),
+                                              _entry_row_flow_config(entry, flow_config))
+
+
+def _entry_cooling_flow_set_ex(entry, file_name=None, hp_id=None, flow_config=None):
+    """``(flow_type, flow_set_value, reason, computed)`` for a cooling row.
+
+    The typed cooling flow of the row's set first. When that box is empty and
+    the set's own cooling capacity is filled (the pairs in
+    ``unit_config.COOLING_FLOW_CALC_PAIRS``; the 18 °C set never uses the
+    fan-coil capacity), the flow computed from it at ΔT 5 K, with
+    ``computed`` True. Read at query time; never saved. A per_test cooling
+    mode follows the row's ``flow_config``: var / variable is not scored, any
+    other label is scored like fixed.
+    """
+    fc = _entry_row_flow_config(entry, flow_config)
+    design = _entry_cooling_design(entry, file_name=file_name, hp_id=hp_id, flow_config=fc)
     if design.get('mode') == 'variable':
-        return None, None, COOLING_FLOW_VARIABLE
+        return None, None, COOLING_FLOW_VARIABLE, False
     ft, fv = design.get('flow_type'), design.get('flow_set_value')
     try:
         fv = float(fv) if fv is not None else None
     except (TypeError, ValueError):
         fv = None
-    if (design.get('mode') != 'fixed' or ft not in ('mass', 'volume')
-            or fv is None or not np.isfinite(fv) or fv <= 0):
-        return None, None, COOLING_FLOW_NOT_SET
-    return ft, fv, ''
+    if (design.get('mode') == 'fixed' and ft in ('mass', 'volume')
+            and fv is not None and np.isfinite(fv) and fv > 0):
+        return ft, fv, '', False
+    if design.get('mode') == 'fixed' and design.get('flow_set_value') is None:
+        comp = unit_config.computed_cooling_flow_set(
+            _entry_flow_profile(entry, file_name=file_name, hp_id=hp_id),
+            (entry or {}).get('condition_set_id'), fc)
+        if comp:
+            return comp['flow_type'], comp['flow_set_value'], '', True
+    return None, None, COOLING_FLOW_NOT_SET, False
+
+
+def _entry_cooling_flow_set(entry, file_name=None, hp_id=None, flow_config=None):
+    """``(flow_type, flow_set_value, reason)`` a cooling row's flow is compared with.
+
+    Only the profile's cooling flow (``resolve_cooling_design``): mode ``fixed``,
+    type ``mass`` / ``volume`` and a number > 0, else the flow computed from the
+    set's own cooling capacity (``_entry_cooling_flow_set_ex``). Otherwise
+    ``(None, None, why)``. Never the heating ``flow_set_value``, never
+    ``hp_design`` and never the heating ``flow_mode`` — one profile may be
+    variable-flow heating and fixed-flow cooling, or the other way round. Call
+    only for a cooling row.
+    """
+    ft, fv, why, _computed = _entry_cooling_flow_set_ex(
+        entry, file_name=file_name, hp_id=hp_id, flow_config=flow_config)
+    return ft, fv, why
+
+
+def _entry_stored_flow_set(entry):
+    """``(type, value)`` of the row's stored Deviations flow set, or ``(None, None)``."""
+    entry = entry or {}
+    stored_type = str(entry.get('dev_flow_set_type') or '').strip().lower()
+    try:
+        stored_val = (float(entry.get('dev_flow_setpoint'))
+                      if entry.get('dev_flow_setpoint') is not None else None)
+    except (TypeError, ValueError):
+        stored_val = None
+    if stored_type in ('mass', 'volume') and stored_val is not None and stored_val > 0:
+        return stored_type, stored_val
+    return None, None
+
+
+def _entry_heating_flow_set(entry, hp_id, file_name, stored='block'):
+    """``(flow_type, flow_set_value, computed)`` for a heating fixed-flow row.
+
+    Order: the profile's typed application flow (MT: then flow_set_value, then
+    hp_design, ``get_flow_set_for_hp``); then the row's stored Deviations set;
+    only then the flow computed from the application capacity
+    (``unit_config.computed_heating_flow_set``), with ``computed`` True. An LT /
+    HT row of a resolved profile skips hp_design and the stored set: an empty
+    own box means no setpoint, or the computed flow when that column qualifies.
+
+    ``stored``: 'use' scores against the stored set (the flow figure, as
+    before); 'block' does not score against it (as before) but lets it stop the
+    computed flow; 'ignore' skips it (the Deviations calculation, which is about
+    to overwrite it). A typed number, even one that is not > 0, stops the
+    computed flow. The computed number is read at query time and never saved.
+    """
+    entry = entry or {}
+    application = _entry_application(entry, file_name, hp_id)
+    ft, fv = get_flow_set_for_hp(
+        hp_id, file_name=file_name, profile_id=entry.get('profile_id'), application=application)
+    if ft and fv is not None and fv > 0:
+        return ft, fv, False
+    profile = _entry_flow_profile(entry, file_name=file_name, hp_id=hp_id)
+    if stored != 'ignore' and not unit_config.heating_app_own_only(profile, application):
+        stored_ft, stored_fv = _entry_stored_flow_set(entry)
+        if stored_ft:
+            return (stored_ft, stored_fv, False) if stored == 'use' else (ft, fv, False)
+    if fv is None:
+        comp = unit_config.computed_heating_flow_set(
+            profile, application, entry.get('condition_set_id'))
+        if comp:
+            return comp['flow_type'], comp['flow_set_value'], True
+    return ft, fv, False
+
+
+def _computed_flow_display(flow_type, flow_set_value):
+    """``m_set 0.336 kg/s (computed)``; a computed set is always mass."""
+    u = 'kg/s' if flow_type == 'mass' else 'm³/h'
+    pre = 'm_set' if flow_type == 'mass' else 'v_set'
+    return f"{pre} {flow_set_value:.3f} {u} (computed)"
 
 
 def _finite_or_none(value):
@@ -14535,6 +14913,8 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
             out['flow'] = (None, cool_why)
         elif not cooling and _entry_is_variable_flow(entry):
             out['flow'] = (None, 'variable-flow test — flow % is not scored')
+        elif not cooling and _entry_heating_flow_not_set(entry):
+            out['flow'] = (None, HEATING_FLOW_NOT_SET_REASON)
         elif not cooling and 'flow' not in applicable:
             out['flow'] = (None, 'the flow check does not apply')
         elif window_dev is None:
@@ -14545,8 +14925,8 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
             if cooling:
                 flow_type, flow_set = cool_type, cool_set
             else:
-                flow_type, flow_set = get_flow_set_for_hp(
-                    entry.get('hp_id'), file_name=file_name, profile_id=entry.get('profile_id'))
+                flow_type, flow_set, _computed = _entry_heating_flow_set(
+                    entry, entry.get('hp_id'), file_name)
             if not flow_type or flow_set is None or flow_set <= 0:
                 out['flow'] = (None, 'no flow set for this unit')
             else:
@@ -14890,6 +15270,8 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
             out['flow'] = (None, cool_why)
         elif not cooling and _entry_is_variable_flow(entry):
             out['flow'] = (None, 'variable-flow test — flow % is not scored')
+        elif not cooling and _entry_heating_flow_not_set(entry):
+            out['flow'] = (None, HEATING_FLOW_NOT_SET_REASON)
         elif not cooling and 'flow' not in applicable:
             out['flow'] = (None, 'the flow check does not apply')
         else:
@@ -14900,8 +15282,8 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
                 if cooling:
                     flow_type, flow_set = cool_type, cool_set
                 else:
-                    flow_type, flow_set = get_flow_set_for_hp(
-                        entry.get('hp_id'), file_name=file_name, profile_id=entry.get('profile_id'))
+                    flow_type, flow_set, _computed = _entry_heating_flow_set(
+                        entry, entry.get('hp_id'), file_name)
                 if not flow_type or flow_set is None or flow_set <= 0:
                     out['flow'] = (None, 'no flow set for this unit')
                 else:
@@ -15454,6 +15836,10 @@ def _guideline_eval_parent_sets(entry) -> dict:
         out['variable_flow'] = bool(_entry_is_variable_flow(entry))
     except Exception:
         out['variable_flow'] = False
+    try:
+        out['flow_not_set'] = (not cooling) and bool(_entry_heating_flow_not_set(entry))
+    except Exception:
+        out['flow_not_set'] = False
     if cooling:
         try:
             out['tsup'] = _entry_cooling_setpoints(entry)[1]
@@ -15493,7 +15879,8 @@ def _guideline_eval_parent_devs(values, sets) -> dict:
         out['tmean'] = (None, sets.get('tmean_reason')
                         or 'switch point — the mean water temperature is not scored')
     elif not sets.get('variable_flow'):
-        out['tmean'] = (None, 'fixed-flow test — the mean water temperature is not scored')
+        out['tmean'] = (None, HEATING_FLOW_NOT_SET_TMEAN_REASON if sets.get('flow_not_set')
+                        else 'fixed-flow test — the mean water temperature is not scored')
     elif tmean_set is None:
         out['tmean'] = (None, sets.get('tmean_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['tmean'])
     elif tmean is None:
@@ -16739,15 +17126,27 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
     import io
     import contextlib
     with contextlib.redirect_stdout(io.StringIO()):
-        df_sheet, lab_corr_missing, prep_reason = _prepare_sheet_for_analysis(df_full, file_name)
-        # ΔCOP goes through the same prepared frame, so this sheet is opened once.
-        sheets = {(file_name, data_set): (df_sheet, lab_corr_missing,
-                                          prep_reason or 'the sheet could not be read')}
+        # One prepared frame per distinct climate × application × condition set
+        # of this sheet's rows: the virtual BUH T_supply_set is the row's own outlet.
+        prepared_by_row = {}
+
+        def _prepared_for(parent_row):
+            kw = _row_supply_set_kwargs(parent_row)
+            key = (kw['climate'], kw['application'], kw['condition_set_id'])
+            if key not in prepared_by_row:
+                prepared_by_row[key] = _prepare_sheet_for_analysis(df_full, file_name, **kw)
+            return prepared_by_row[key]
+
+        sheets = {}
         spec_h = (interval_cfg.get('intervals') or {}).get('H') or {}
         spec_d = (interval_cfg.get('intervals') or {}).get('D') or {}
         spec_s = (interval_cfg.get('intervals') or {}).get('S') or {}
         for row, ev, dt_windows in items:
             parent = _entry_with_hp_id(parents.get(int(row['rowid'])) or {})
+            df_sheet, lab_corr_missing, prep_reason = _prepared_for(parent)
+            # ΔCOP goes through the same prepared frame, so this sheet is opened once.
+            sheets[(file_name, data_set)] = (df_sheet, lab_corr_missing,
+                                             prep_reason or 'the sheet could not be read')
             if _entry_is_cooling(parent):
                 # The cooling flow the flow cells are scored against, so page load
                 # can tell a current flow score from one made before or against
@@ -16983,8 +17382,13 @@ def _guideline_piece_payloads(entries, periods_by_rowid, cached, sheets=None):
             continue
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                df_sheet, lab_corr_missing, prep_reason = _prepare_sheet_for_analysis(df_full, file_name)
+                prepared_by_row = {}
                 for row, entry in items:
+                    kw = _row_supply_set_kwargs(entry)
+                    key = (kw['climate'], kw['application'], kw['condition_set_id'])
+                    if key not in prepared_by_row:
+                        prepared_by_row[key] = _prepare_sheet_for_analysis(df_full, file_name, **kw)
+                    df_sheet, lab_corr_missing, prep_reason = prepared_by_row[key]
                     _apply_guideline_pieces(row, _entry_with_hp_id(entry), df_sheet, df_full,
                                             file_name, lab_corr_missing, prep_reason, buffer_s)
         except Exception as exc:
@@ -17145,7 +17549,8 @@ def _guideline_row_sets(entry, cache=None) -> dict:
     else:
         flow = (_safe(
             get_flow_set_for_hp, hp_id, file_name=file_name,
-            profile_id=entry.get('profile_id')) or (None, None))
+            profile_id=entry.get('profile_id'),
+            application=_entry_application(entry, file_name, hp_id)) or (None, None))
     climate, application = _safe(_entry_climate_application, entry) or (None, None)
     out = {
         'db': db_set,
@@ -19301,19 +19706,24 @@ def calculate_entry_deviations(file_name, data_set, start_time, end_time, warnin
             entry_for_flow.setdefault('hp_id', hp_id)
         # Cooling set: only the profile's fixed cooling flow, decided by the cooling
         # mode — never the heating flow or the heating flow_mode. Heating: as before.
+        # A flow computed from the application capacity scores like a typed one,
+        # but flow_setpoint / flow_set_type stay None so it is never saved.
+        flow_computed = False
         if cooling_unscored:
-            flow_type, flow_set_value, _cool_why = _entry_cooling_flow_set(entry_for_flow)
-        elif not _entry_is_variable_flow(entry_for_flow):
-            flow_type, flow_set_value = get_flow_set_for_hp(
-                hp_id, file_name=file_name, profile_id=entry_for_flow.get('profile_id')
-            ) if (hp_id or file_name) else (None, None)
+            flow_type, flow_set_value, _cool_why, flow_computed = _entry_cooling_flow_set_ex(entry_for_flow)
+        elif (not _entry_is_variable_flow(entry_for_flow)
+              and not _entry_heating_flow_not_set(entry_for_flow)):
+            flow_type, flow_set_value, flow_computed = _entry_heating_flow_set(
+                entry_for_flow, hp_id, file_name, stored='ignore'
+            ) if (hp_id or file_name) else (None, None, False)
         else:
             flow_type, flow_set_value = None, None
         if flow_type and flow_set_value is not None and flow_set_value > 0:
             flow_col = 'mass flow' if flow_type == 'mass' else 'volume flow'
             if flow_col in cycle_data.columns:
-                flow_setpoint = flow_set_value
-                flow_set_type = flow_type
+                if not flow_computed:
+                    flow_setpoint = flow_set_value
+                    flow_set_type = flow_type
                 if not _has_valid_points(cycle_data[flow_col]):
                     _note_missing_quantity(file_name, data_set, f'flow ({flow_col})', warning_list)
                 else:
@@ -19575,10 +19985,11 @@ def calculate_entry_deviation_metrics(file_name, data_set, start_time, end_time,
             entry_for_flow.setdefault('hp_id', hp_id)
         if cooling_unscored:
             flow_type, flow_set_value, _cool_why = _entry_cooling_flow_set(entry_for_flow)
-        elif not _entry_is_variable_flow(entry_for_flow):
-            flow_type, flow_set_value = get_flow_set_for_hp(
-                hp_id, file_name=file_name, profile_id=entry_for_flow.get('profile_id')
-            ) if (hp_id or file_name) else (None, None)
+        elif (not _entry_is_variable_flow(entry_for_flow)
+              and not _entry_heating_flow_not_set(entry_for_flow)):
+            flow_type, flow_set_value, _computed = _entry_heating_flow_set(
+                entry_for_flow, hp_id, file_name
+            ) if (hp_id or file_name) else (None, None, False)
         else:
             flow_type, flow_set_value = None, None
         flow_instantaneous_pct = load_permissible_deviations().get('flow_instantaneous_pct', 2.5)
@@ -20404,9 +20815,30 @@ def deviations():
             else:
                 stats['mean_tmean_deviation'] = None
 
+            # A flow scored against a computed set is stored without its set; name
+            # that set at read time (it is never written back).
+            if (not stats['tmean_is_variable_flow'] and stats.get('flow_setpoint') is None
+                    and (stats.get('mean_flow_dev_pct') is not None
+                         or stats.get('flow_percentage') is not None)):
+                try:
+                    if _entry_is_cooling(entry):
+                        _cft, _cfv, _cwhy, _ccomp = _entry_cooling_flow_set_ex(
+                            _entry_with_hp_id(entry), entry.get('file_name'),
+                            flow_config=entry.get(flow_key) if flow_key else None)
+                    else:
+                        _cft, _cfv, _ccomp = _entry_heating_flow_set(
+                            entry, entry.get('hp_id'), entry.get('file_name'))
+                except Exception:
+                    _cft, _cfv, _ccomp = None, None, False
+                if _ccomp and _cft and _cfv:
+                    stats['flow_setpoint_display'] = _computed_flow_display(_cft, _cfv)
+
             # Flow checks apply only to fixed-flow tests (PD-04). Hide stored % on
             # variable-flow rows so old databases do not need a recalculation.
-            if stats['tmean_is_variable_flow']:
+            # A heating row whose flow mode is not set hides them too.
+            stats['flow_not_set'] = bool(
+                not _entry_is_cooling(entry) and _entry_heating_flow_not_set(entry))
+            if stats['tmean_is_variable_flow'] or stats['flow_not_set']:
                 stats['flow_setpoint'] = None
                 stats['flow_set_type'] = None
                 stats['flow_setpoint_display'] = None
@@ -20419,7 +20851,8 @@ def deviations():
             # Qset and Mean Q deviation — signed: positive = above Qset, negative = below; uses QCorrwBUH when available
             hp_id = entry.get(hp_key) if hp_key else None
             pdesign = get_pdesign_for_hp(
-                hp_id, conn, file_name=entry.get('file_name'), profile_id=entry.get('profile_id')
+                hp_id, conn, file_name=entry.get('file_name'), profile_id=entry.get('profile_id'),
+                application=_entry_application(entry, hp_id=hp_id)
             )
             # Qset is the heating design capacity at this dry-bulb: never on a
             # cooling row, whose dry-bulb set is the cooling one and whose
@@ -20573,7 +21006,9 @@ PERIOD_STAT_DISPLAY_TITLES = {
     'avg_dp_source_abs': ('mean |Δp| source bar: source pressure difference, sign removed, bar. '
                           'The mean of the absolute value of each sample of the stored column '
                           'Pressure difference_source. Water-to-water with a fixed source flow '
-                          'and dp_source_set_bar only; other rows leave it empty.'),
+                          'and a source pressure set for the row application only '
+                          '(LT / HT dp_source_<app>_bar, MT dp_source_set_bar); '
+                          'other rows leave it empty.'),
     'avg_t_in_source': ('mean T source inlet °C: the mean of T_in_source, the liquid heat source '
                         'inlet temperature (not the indoor return and not the source pressure). '
                         'Coloured against the 10 °C source inlet set: H / On ±0.2 K, S / Off '
@@ -20582,13 +21017,13 @@ PERIOD_STAT_DISPLAY_TITLES = {
                         'until it is saved again.'),
     'avg_volume_flow_source': ('mean source volume flow m³/h: the mean of volume flow_source, the '
                                'liquid heat source loop (not the sink flow). Coloured only when the '
-                               'source flow is fixed with a volume set (source_flow_set_value): '
+                               'source flow is fixed with a volume set for the row application (source_flow_set_<app>; MT falls back to source_flow_set_value): '
                                'H / On ±1 % of set, S / Off ±2.5 % of set, D uncoloured. '
                                'Water-to-water rows only; other rows leave it empty. A period '
                                'saved before this column existed stays empty until it is saved again.'),
     'avg_mass_flow_source': ('mean source mass flow kg/s: the mean of mass flow_source, the '
                              'liquid heat source loop (not the sink flow). Coloured only when the '
-                             'source flow is fixed with a mass set (source_flow_set_value): '
+                             'source flow is fixed with a mass set for the row application (source_flow_set_<app>; MT falls back to source_flow_set_value): '
                              'H / On ±1 % of set, S / Off ±2.5 % of set, D uncoloured. '
                              'Water-to-water rows only; other rows leave it empty. A period '
                              'saved before this column existed stays empty until it is saved again.'),
@@ -20780,10 +21215,14 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
         flow = _safe(_entry_cooling_flow_set, entry, file_name) or (None, None, '')
         variable_flow = flow[2] == COOLING_FLOW_VARIABLE
     else:
-        flow = _safe(_entry_flow_set, entry, hp_id, file_name) or (None, None, '')
         variable_flow = bool(_safe(_entry_is_variable_flow, entry))
+        if _safe(_entry_heating_flow_not_set, entry):
+            flow = (None, None, HEATING_FLOW_NOT_SET_REASON)
+        else:
+            flow = _safe(_entry_flow_set, entry, hp_id, file_name) or (None, None, '')
     pdesign = _safe(get_pdesign_for_hp, hp_id, conn,
-                    file_name=file_name, profile_id=entry.get('profile_id'))
+                    file_name=file_name, profile_id=entry.get('profile_id'),
+                    application=_entry_application(entry, file_name, hp_id))
     _ua, q_set = compute_ua_and_qset(pdesign, None if cooling else db_set)
     out = {
         'cooling': cooling,
@@ -20797,6 +21236,7 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
         'flow_set_type': flow[0],
         'flow_set': flow[1],
         'variable_flow': variable_flow,
+        'flow_not_set': (not cooling) and flow[2] == HEATING_FLOW_NOT_SET_REASON,
         # Sink pressure-difference set in bar: dp_set_bar on a heating or hybrid
         # row, dp_cooling_set_bar on a cooling row; or None with the reason:
         # variable flow, no fixed cooling flow, or no set stored.
@@ -20951,6 +21391,8 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
         # Fixed flow only, and only the column that matches the stored set type.
         if sp.get('variable_flow'):
             return ('', 'variable-flow test — there is no flow band')
+        if sp.get('flow_not_set'):
+            return ('', HEATING_FLOW_NOT_SET_REASON)
         flow_type = sp.get('flow_set_type')
         if not flow_type or sp.get('flow_set') is None:
             return ('', PERIOD_STAT_COLOUR_NO_SETPOINT['flow'])
@@ -20982,6 +21424,8 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
     if quantity == 'tmean' and not sp.get('variable_flow'):
         # Fixed-flow tests sit above the Table 3 mean at part load by physics;
         # they are judged on Tsup instead (same rule as the parent Deviations).
+        if sp.get('flow_not_set'):
+            return ('', HEATING_FLOW_NOT_SET_TMEAN_REASON)
         return ('', 'fixed-flow test — the mean water temperature is not scored')
 
     val = _guideline_num(value)
@@ -23115,19 +23559,12 @@ def _draw_parent_overlay(ax, limits, colour, label=PARENT_OVERLAY_LABEL):
 
 
 def _entry_flow_set(entry, hp_id, file_name):
-    """(set type, set value, reason). The unit profile wins; the stored Deviations set is the fallback."""
+    """(set type, set value, reason, computed). The unit profile wins, then
+    hp_design, then the stored Deviations set; last a flow computed from the
+    application capacity (``computed`` True, never saved)."""
     entry = entry or {}
-    flow_type, flow_set_value = get_flow_set_for_hp(
-        hp_id, file_name=file_name, profile_id=entry.get('profile_id'))
-    if not flow_type or flow_set_value is None or flow_set_value <= 0:
-        stored_type = str(entry.get('dev_flow_set_type') or '').strip().lower()
-        try:
-            stored_val = (float(entry.get('dev_flow_setpoint'))
-                          if entry.get('dev_flow_setpoint') is not None else None)
-        except (TypeError, ValueError):
-            stored_val = None
-        if stored_type in ('mass', 'volume') and stored_val is not None and stored_val > 0:
-            flow_type, flow_set_value = stored_type, stored_val
+    flow_type, flow_set_value, computed = _entry_heating_flow_set(
+        entry, hp_id, file_name, stored='use')
     if not flow_type or flow_set_value is None or flow_set_value <= 0:
         profile = entry.get('profile_id') or ''
         return None, None, (
@@ -23135,8 +23572,8 @@ def _entry_flow_set(entry, hp_id, file_name):
             f'(HP "{hp_id}", profile "{profile}"). '
             'Set volume-flow or mass-flow on the unit profile (Profiles page). '
             'A missing mass-flow column in the sheet is not the cause — '
-            'the plot uses the configured set type (volume or mass).')
-    return flow_type, flow_set_value, ''
+            'the plot uses the configured set type (volume or mass).'), False
+    return flow_type, flow_set_value, '', computed
 
 
 def _flow_deviation_figure(entry, hp_id, file_name, data_set, cycle_data,
@@ -23149,14 +23586,16 @@ def _flow_deviation_figure(entry, hp_id, file_name, data_set, cycle_data,
     if _entry_is_cooling(entry):
         # A cooling row is drawn against the profile's fixed cooling flow only —
         # never the heating flow, the heating mode or the stored Deviations set.
-        flow_type, flow_set_value, _why = _entry_cooling_flow_set(
+        flow_type, flow_set_value, _why, flow_computed = _entry_cooling_flow_set_ex(
             _entry_with_hp_id(entry or {}), file_name, hp_id)
         if flow_type is None:
             return None, 'Flow band does not apply: ' + COOLING_NOT_SCORED + '.'
     else:
         if _entry_is_variable_flow(entry):
             return None, 'Flow band does not apply to variable-flow tests (judged on Tmean / Tsup).'
-        flow_type, flow_set_value, reason = _entry_flow_set(entry, hp_id, file_name)
+        if _entry_heating_flow_not_set(entry):
+            return None, 'Flow band does not apply: ' + HEATING_FLOW_NOT_SET_REASON + '.'
+        flow_type, flow_set_value, reason, flow_computed = _entry_flow_set(entry, hp_id, file_name)
         if reason:
             return None, reason
     if cycle_data is None or getattr(cycle_data, 'empty', True):
@@ -23187,7 +23626,8 @@ def _flow_deviation_figure(entry, hp_id, file_name, data_set, cycle_data,
             linewidth=1.5, color='teal', zorder=3)
     _shade_guideline_clock_spans(ax, clock_spans)
     ax.axhline(y=flow_set_value, color='green', linestyle='-', linewidth=2,
-               label=f'Set point: {flow_set_value:.4g} {unit}', alpha=0.7, zorder=2)
+               label=f'Set point: {flow_set_value:.4g} {unit}' + (' (computed)' if flow_computed else ''),
+               alpha=0.7, zorder=2)
     ax.axhline(y=mean_flow, color='orange', linestyle='-', linewidth=2,
                label=f'Mean: {mean_flow:.4g} {unit}', alpha=0.85, zorder=2)
     if steps:
@@ -23556,6 +23996,35 @@ def plot_flow_deviation():
         traceback.print_exc()
         return jsonify({'success': False, 'message': str(e)})
 
+def _scatter_test_condition(entry):
+    """Strip (x-axis) value for one Scatter row.
+
+    Hybrid switch row -> its stored token (thp_on / tfb_off).
+    Otherwise the row's letter: dev_test_condition, then test_cond.
+    Only when the row has no letter, fall back to reading the file name.
+    """
+    if not _entry_is_cooling(entry):
+        token = hybrid_switch_token(entry)
+        if token:
+            return token
+    for key in ('dev_test_condition', 'test_cond'):
+        letter = unit_config.condition_letter(entry.get(key))
+        if letter:
+            return letter
+    import re
+    file_name = entry.get('file_name') or ''
+    test_condition = None
+    parts = file_name.split('_')
+    if len(parts) >= 3:
+        test_condition = parts[2][0] if len(parts[2]) > 0 else None
+        if test_condition not in ['E', 'A', 'F', 'B', 'C', 'D']:
+            name_without_ext = file_name.rsplit('.', 1)[0] if '.' in file_name else file_name
+            match = re.search(r'\s+([EAFBCD])', name_without_ext, re.IGNORECASE)
+            if match:
+                test_condition = match.group(1).upper()
+    return test_condition
+
+
 @app.route('/scatter')
 def scatter():
     """Display scatter plot generation page"""
@@ -23605,22 +24074,10 @@ def scatter():
         # If scatter_dataset is empty, default_entries stays empty (user needs to select entries)
         
         # Extract test condition from file_name; collect unit + flow combinations
-        import re
         all_idents = []
         unresolved_files = []
         for entry in default_entries:
-            file_name = entry.get('file_name', '')
-            test_condition = None
-            if file_name:
-                parts = file_name.split('_')
-                if len(parts) >= 3:
-                    test_condition = parts[2][0] if len(parts[2]) > 0 else None
-                    if test_condition not in ['E', 'A', 'F', 'B', 'C', 'D']:
-                        name_without_ext = file_name.rsplit('.', 1)[0] if '.' in file_name else file_name
-                        match = re.search(r'\s+([EAFBCD])', name_without_ext, re.IGNORECASE)
-                        if match:
-                            test_condition = match.group(1).upper()
-            entry['extracted_test_condition'] = test_condition
+            entry['extracted_test_condition'] = _scatter_test_condition(entry)
 
             ident = unit_config.unit_key_and_label(entry)
             all_idents.append(ident)
@@ -23720,11 +24177,104 @@ def scatter():
     finally:
         conn.close()
 
+# Scatter "Evaluation": the y column -> the saved evaluation-window payload key.
+# A column not listed has no evaluation value and gives no evaluation points.
+SCATTER_EVAL_PAYLOAD_KEYS = {
+    'avg_t_db': 'eval_avg_t_db',
+    'avg_t_wb': 'eval_avg_t_wb',
+    'avg_t_supply': 'eval_tsup',
+    'avg_t_sup_buh': 'eval_tsup',
+    'avg_heating_capacity_corr': 'eval_q',
+    'avg_heating_capacity_corr_wbuh': 'eval_q',
+    'avg_power_input_corr': 'eval_p',
+    'cop_corr': 'eval_cop',
+    'avg_volume_flow': 'eval_avg_volume_flow',
+    'avg_mass_flow': 'eval_avg_mass_flow',
+    'avg_volume_flow_source': 'eval_avg_volume_flow_source',
+    'avg_mass_flow_source': 'eval_avg_mass_flow_source',
+    'avg_t_in_source': 'eval_avg_t_in_source',
+    'avg_t_mean_log': 'eval_avg_t_mean_log',
+}
+SCATTER_MEAN_SOURCES = ('parent', 'evaluation')
+
+
+def _scatter_is_yes(value) -> bool:
+    """The scatter YES reading: YES, Y, 1, TRUE (any case)."""
+    return bool(value) and str(value).strip().upper() in ('YES', 'Y', '1', 'TRUE')
+
+
+def _safe_int_rowid(value):
+    """A rowid as int, or None."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _scatter_cop_flag_column(entry) -> str | None:
+    """The COP_Dataset column of a results row, found the way Reset Scatter finds it."""
+    for col in (entry or {}).keys():
+        low = str(col).lower()
+        if low in ('cop_dataset', 'cop dataset') or ('cop' in low and 'dataset' in low):
+            return col
+    return None
+
+
+def _scatter_eval_payloads(conn, entries) -> dict:
+    """``{rowid: payload}`` of the saved evaluation-window scores. Read only.
+
+    Only COP-flag YES rows are looked up. A payload counts only when its
+    fingerprint still matches the saved clocks, the same test the stored Eval
+    shading uses, so a window from older clocks is never plotted. Nothing is
+    recomputed, no sheet is opened and nothing is written.
+    """
+    if not entries:
+        return {}
+    cop_col = _scatter_cop_flag_column(entries[0])
+    if cop_col is None:
+        return {}
+    rids = []
+    for e in entries:
+        if _scatter_is_yes(e.get(cop_col)):
+            try:
+                rids.append(int(e['rowid']))
+            except (KeyError, TypeError, ValueError):
+                continue
+    if not rids:
+        return {}
+    try:
+        buffer_s = _guideline_buffer_s()
+        periods = _guideline_periods_by_rowid(conn, rids, buffer_s)
+        cached = _load_guideline_scores(conn, rids)
+    except Exception:
+        return {}
+    out = {}
+    for rid in rids:
+        hit = cached.get(rid)
+        p = periods.get(rid)
+        if not hit or not p:
+            continue
+        if hit[0] != _guideline_score_fingerprint(p, buffer_s):
+            continue
+        out[rid] = hit[1]
+    return out
+
+
 @app.route('/generate_scatter_plots', methods=['POST'])
 def generate_scatter_plots():
-    """Generate scatter plots for selected entries"""
+    """Generate scatter plots for selected entries.
+
+    ``mean_source`` 'parent' (default) plots the parent-cycle means as always.
+    'evaluation' plots the saved evaluation-window mean of COP-flag YES rows
+    only; there is no parent fill-in for a missing window.
+    """
     try:
         data = request.get_json()
+        mean_source = str(data.get('mean_source') or 'parent').strip().lower()
+        if mean_source not in SCATTER_MEAN_SOURCES:
+            return jsonify({'success': False,
+                            'message': f"Unknown mean source {data.get('mean_source')!r}: use Parent or Evaluation."})
+        use_eval = mean_source == 'evaluation'
         entry_ids = data.get('entry_ids', [])  # List of rowids
         # Support batch: y_parameters (list) generates all in one request so image cache stays in same process
         y_parameters = data.get('y_parameters')
@@ -23826,6 +24376,8 @@ def generate_scatter_plots():
                         return jsonify({'success': False, 'message': 'No entries match the selected climate / application filter.'})
             multi_slice = len(set(entry_climate_app)) > 1
 
+            eval_payloads = _scatter_eval_payloads(conn, entries) if use_eval else {}
+
             generated_plots = []
             entry_idents = unit_config.disambiguate_labels(
                 [unit_config.unit_key_and_label(e) for e in entries]
@@ -23879,23 +24431,16 @@ def generate_scatter_plots():
                     if not flow_config:
                         missing_flow.append(file_name)
 
-                    test_condition = None
-                    if file_name:
-                        parts = file_name.split('_')
-                        if len(parts) >= 3:
-                            test_condition = parts[2][0] if len(parts[2]) > 0 else None
-                            if test_condition not in ['E', 'A', 'F', 'B', 'C', 'D']:
-                                import re
-                                name_without_ext = file_name.rsplit('.', 1)[0] if '.' in file_name else file_name
-                                match = re.search(r'\s+([EAFBCD])', name_without_ext, re.IGNORECASE)
-                                if match:
-                                    test_condition = match.group(1).upper()
-                    # Hybrid switch point: its strip is the stored condition
-                    # (thp_on / tfb_off), never a letter read from the filename.
-                    if not _entry_is_cooling(entry) and hybrid_switch_token(entry):
-                        test_condition = hybrid_switch_token(entry)
+                    test_condition = _scatter_test_condition(entry)
 
-                    y_value = entry.get(y_parameter)
+                    if use_eval:
+                        # Saved evaluation-window mean only; no parent fill-in.
+                        eval_key = SCATTER_EVAL_PAYLOAD_KEYS.get(y_parameter)
+                        payload = eval_payloads.get(_safe_int_rowid(entry.get('rowid')))
+                        y_value = (_guideline_num(payload.get(eval_key))
+                                   if eval_key and payload is not None else None)
+                    else:
+                        y_value = entry.get(y_parameter)
                     if y_value is not None:
                         try:
                             y_value = float(y_value)
@@ -23969,8 +24514,12 @@ def generate_scatter_plots():
                 print(f"DEBUG: DataFrame HP labels (first 20): {df['hp_label'].head(20).tolist()}")
                 print(f"DEBUG: DataFrame flow configs (first 20): {df['flow_config'].head(20).tolist()}")
             
-                hp_flow_combos = df.groupby(['hp_label', 'flow_config']).size().reset_index()
-                hp_flow_combos.columns = ['hp_label', 'flow_config', 'count']
+                # One plot per unit × flow × climate × application slice:
+                # LT and MT points never share axes.
+                df['climate'] = df['climate'].fillna('').astype(str)
+                df['application'] = df['application'].fillna('').astype(str)
+                hp_flow_combos = df.groupby(['hp_label', 'flow_config', 'climate', 'application']).size().reset_index()
+                hp_flow_combos.columns = ['hp_label', 'flow_config', 'climate', 'application', 'count']
             
                 print(f"Found {len(hp_flow_combos)} HP/Flow combinations for plotting")
                 print(f"DEBUG: HP/Flow combinations found:")
@@ -24040,9 +24589,11 @@ def generate_scatter_plots():
                     # Match the error message code exactly: str(combo['hp_label']).strip() and str(combo['flow_config']).strip().lower()
                     filtered_data = df[
                         (df['hp_label'].astype(str).str.strip() == str(combo['hp_label']).strip()) & 
-                        (df['flow_config'].astype(str).str.strip().str.lower() == str(combo['flow_config']).strip().lower())
+                        (df['flow_config'].astype(str).str.strip().str.lower() == str(combo['flow_config']).strip().lower()) &
+                        (df['climate'] == combo['climate']) &
+                        (df['application'] == combo['application'])
                     ]
-                
+
                     # Normalize for display and plot generation
                     hp_label = str(combo_hp_raw).strip() if pd.notna(combo_hp_raw) else ''
                     flow_config = str(combo_flow_raw).strip().lower() if pd.notna(combo_flow_raw) else ''
@@ -24098,18 +24649,11 @@ def generate_scatter_plots():
                         if raw_pid is not None and not pd.isna(raw_pid):
                             profile_id = str(raw_pid).strip() or None
 
-                    # Append climate/application to label when showing multiple slices
-                    plot_unit_label = unit_label
-                    plot_climate = ''
-                    plot_application = ''
-                    if multi_slice and 'climate' in filtered_data.columns and 'application' in filtered_data.columns:
-                        slices = filtered_data[['climate', 'application']].drop_duplicates()
-                        slice_labels = [f"{r['climate']}/{r['application']}" for _, r in slices.iterrows()]
-                        slice_tag = ', '.join(sorted(slice_labels))
-                        plot_unit_label = f"{unit_label} [{slice_tag}]"
-                        if len(slices) == 1:
-                            plot_climate = str(slices.iloc[0]['climate'])
-                            plot_application = str(slices.iloc[0]['application'])
+                    # Each plot is exactly one climate/application slice; the title names it.
+                    plot_climate = str(combo['climate'])
+                    plot_application = str(combo['application'])
+                    slice_tag = '/'.join(p for p in (plot_climate, plot_application) if p)
+                    plot_unit_label = f"{unit_label} [{slice_tag}]" if slice_tag else unit_label
 
                     try:
                         plot_image = generate_stripplot(
@@ -24117,9 +24661,11 @@ def generate_scatter_plots():
                             mean_db_k=mean_db_k, mean_wb_k=mean_wb_k, mean_tsup_k=mean_tsup_k,
                             mean_q_pct=mean_q_pct, mean_flow_pct=mean_flow_pct,
                             unit_label=plot_unit_label, profile_id=profile_id,
+                            title_suffix=' — evaluation' if use_eval else '',
                         )
 
                         generated_plots.append({
+                            'mean_source': mean_source,
                             'hp_label': hp_label,
                             'unit_label': plot_unit_label,
                             'flow_config': flow_config,
@@ -24149,6 +24695,20 @@ def generate_scatter_plots():
                     image_len = len(p.get('image', '')) if has_image else 0
                     print(f"  Plot {i+1}: HP={p.get('hp_label')}, Flow={p.get('flow_config')}, has_image={has_image}, image_len={image_len}")
             
+            # Evaluation: name every parameter that got no points. Never fall back to parent.
+            eval_empty = []
+            if use_eval:
+                plotted = {p.get('y_parameter') for p in valid_plots}
+                eval_empty = [p for p in y_parameters if p not in plotted]
+                if not valid_plots:
+                    return jsonify({
+                        'success': False,
+                        'message': ('Evaluation: no points for ' + ', '.join(eval_empty) + '. '
+                                    'A point needs COP flag YES and a saved evaluation-window value '
+                                    'for that parameter (Guideline Windows, scores matching the saved clocks).'),
+                        'plots': [],
+                    })
+
             # If no valid plots were generated, provide detailed debug information
             if len(valid_plots) == 0:
                 error_msg = 'No valid plots generated after filtering and processing.'
@@ -24285,6 +24845,11 @@ def generate_scatter_plots():
                     'Assign a unit profile on Cycle Extract or review so series stay comparable: '
                     + ', '.join(unresolved_warning_files)
                 )
+            if eval_empty:
+                scatter_warnings.append(
+                    'Evaluation: no points for ' + ', '.join(eval_empty)
+                    + ' (COP flag YES and a saved evaluation-window value are both needed).'
+                )
             return jsonify({
                 'success': True,
                 'plots': response_plots,
@@ -24313,15 +24878,21 @@ def scatter_plot_image(image_id):
         abort(404)
     return send_file(BytesIO(raw), mimetype='image/png', max_age=300)
 
-def _stripplot_letter_setpoints(cond, condition_set_ids, quantity):
+def _stripplot_letter_setpoints(cond, condition_set_ids, quantity, rows=None,
+                                profile_id=None, file_name=None):
     """Band centres of one Scatter letter for ``quantity`` 'db', 'wb', 'tsup' or 'q'.
 
     ``condition_set_ids`` are the per-point condition sets of that letter (None for
     a point with no set). Heating points, and points with no set, keep the heating
-    grid (``DEVIATION_SETPOINTS`` / ``TSUP_SETPOINTS``); 'q' returns the heating
-    dry-bulb the heating Qset is computed from. Cooling points add the cooling
-    letter's ``tdb_set`` ('db') or ``tsup_set`` ('tsup') and nothing for 'wb' or
-    'q'. One letter may return both a heating and a cooling centre.
+    grid (``DEVIATION_SETPOINTS``); 'q' returns the heating dry-bulb the heating
+    Qset is computed from. For 'tsup' with ``rows`` (the letter's points), each
+    heating point gives the supply setpoint of its own letter, climate and
+    application, resolved like ``_tsup_setpoint_from_entry`` (row, profile
+    default, condition-set default Average / MT): one centre per distinct value.
+    A point whose slice has no outlet for the letter adds none. Without
+    ``rows`` the heating outlet is the Average / MT ``TSUP_SETPOINTS``.
+    Cooling points add the cooling letter's ``tdb_set`` ('db') or ``tsup_set``
+    ('tsup') and nothing for 'wb' or 'q'. One letter may return several centres.
     """
     ids = [None if v is None or (isinstance(v, float) and pd.isna(v)) else v
            for v in (condition_set_ids or [None])] or [None]
@@ -24334,15 +24905,62 @@ def _stripplot_letter_setpoints(cond, condition_set_ids, quantity):
         elif quantity == 'wb':
             value = heating_db - 1 if heating_db is not None else None
         elif quantity == 'tsup':
-            value = TSUP_SETPOINTS.get(cond, TSUP_SETPOINTS['E'])
+            value = None
+            if rows is not None and len(rows) > 0:
+                # A point whose slice has no outlet for this letter draws no band.
+                centres.extend(_stripplot_heating_tsup_centres(
+                    rows, cond, profile_id=profile_id, file_name=file_name))
+            else:
+                value = TSUP_SETPOINTS.get(cond, TSUP_SETPOINTS['E'])
         else:
             value = None
         if value is not None:
             centres.append(value)
     if cooling_ids and quantity in ('db', 'tsup'):
-        tdb, tsup = _cooling_setpoints(cooling_ids[0], cond)
-        value = tdb if quantity == 'db' else tsup
-        if value is not None and value not in centres:
+        # Each cooling set present (fan coil, 18 °C) adds its own letter centre.
+        for set_id in dict.fromkeys(cooling_ids):
+            tdb, tsup = _cooling_setpoints(set_id, cond)
+            value = tdb if quantity == 'db' else tsup
+            if value is not None and value not in centres:
+                centres.append(value)
+    return centres
+
+
+def _stripplot_heating_tsup_centres(rows, cond, profile_id=None, file_name=None):
+    """Supply setpoints of the heating points (not on a cooling set) of one Scatter letter.
+
+    Each point resolves its own climate and application like
+    ``_tsup_setpoint_from_entry``. One value per distinct temperature, in row order.
+    """
+    def _cell(r, col):
+        v = r.get(col) if col in rows.columns else None
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+        s = str(v).strip()
+        return s or None
+
+    centres, seen = [], {}
+    for _, r in rows.iterrows():
+        entry = {
+            'dev_test_condition': cond,
+            'file_name': _cell(r, 'file_name') or file_name,
+            'profile_id': _cell(r, 'profile_id') or profile_id,
+            'hp_id': _cell(r, 'hp_id'),
+            'climate': _cell(r, 'climate'),
+            'application': _cell(r, 'application'),
+            'condition_set_id': _cell(r, 'condition_set_id'),
+        }
+        if unit_config.is_cooling_condition_set(entry['condition_set_id']):
+            continue
+        key = tuple(entry.values())
+        if key not in seen:
+            try:
+                value = _tsup_setpoint_from_entry(entry, cond, entry['file_name'])
+                seen[key] = float(value) if value is not None else None
+            except Exception:
+                seen[key] = None
+        value = seen[key]
+        if value is not None and all(abs(value - c) > 1e-9 for c in centres):
             centres.append(value)
     return centres
 
@@ -24393,7 +25011,8 @@ def _stripplot_switch_centres(rows, cond, quantity, profile_id=None, file_name=N
                     if outdoor is not None:
                         pdesign = get_pdesign_for_hp(
                             entry['hp_id'], file_name=entry['file_name'],
-                            profile_id=entry['profile_id'])
+                            profile_id=entry['profile_id'],
+                            application=_entry_application(entry))
                         value = compute_ua_and_qset(pdesign, outdoor)[1]
             except Exception:
                 value = None
@@ -24402,6 +25021,42 @@ def _stripplot_switch_centres(rows, cond, quantity, profile_id=None, file_name=N
         if value is not None and all(abs(value - c) > 1e-9 for c in centres):
             centres.append(value)
     return centres
+
+
+def _stripplot_heating_applications(rows, profile_id=None, file_name=None, hp_id=None):
+    """Distinct applications of the heating points (not on a cooling set) in ``rows``.
+
+    Each resolved like a results row (row, profile default, condition-set
+    default). Used to pick a profile's typed per-application capacity / flow for
+    a Scatter band. Returns ``[None]`` when there is no heating point, so the
+    single value is used.
+    """
+    if rows is None or len(rows) == 0:
+        return [None]
+
+    def _cell(r, col):
+        if col not in rows.columns:
+            return None
+        v = r.get(col)
+        return None if v is None or (isinstance(v, float) and pd.isna(v)) else v
+
+    apps = []
+    for _, r in rows.iterrows():
+        set_id = _cell(r, 'condition_set_id')
+        if set_id is not None and unit_config.is_cooling_condition_set(set_id):
+            continue
+        pid = _cell(r, 'profile_id')
+        app = _entry_application({
+            'file_name': _cell(r, 'file_name') or file_name,
+            'profile_id': (str(pid).strip() if pid is not None and str(pid).strip() else profile_id),
+            'hp_id': _cell(r, 'hp_id') or hp_id,
+            'climate': _cell(r, 'climate'),
+            'application': _cell(r, 'application'),
+            'condition_set_id': set_id,
+        })
+        if app not in apps:
+            apps.append(app)
+    return apps or [None]
 
 
 def _stripplot_letter_heating_compared(rows, cond, letter_tdb):
@@ -24434,7 +25089,7 @@ def _stripplot_letter_heating_compared(rows, cond, letter_tdb):
     return not heating_seen
 
 
-def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, mean_wb_k=0.4, mean_tsup_k=0.5, mean_q_pct=5.0, mean_flow_pct=1.0, unit_label=None, profile_id=None):
+def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, mean_wb_k=0.4, mean_tsup_k=0.5, mean_q_pct=5.0, mean_flow_pct=1.0, unit_label=None, profile_id=None, title_suffix=''):
     """Generate a stripplot for given data. Draws permissible deviation bands only for test conditions present in the data.
     mean_q_pct and mean_flow_pct are used for Q (heating capacity) and flow (mass/volume) y_parameters respectively."""
     try:
@@ -24533,10 +25188,23 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
         print(f"DEBUG: Lab palette keys: {sorted(set(palette_keys_str))}")
         print(f"DEBUG: Unique lab_ids in data: {unique_lab_ids}")
         
+        # x-axis order: letters in unit_config.CONDITION_LETTERS order, then hybrid
+        # switch tokens in HYBRID_SWITCH_CONDS order, then any other value in the
+        # order it first appears (so no point is dropped).
+        present_conds = []
+        for c in plot_df['test_condition'].tolist():
+            if c is None or (not isinstance(c, str) and pd.isna(c)):
+                continue
+            if c not in present_conds:
+                present_conds.append(c)
+        x_order = [c for c in unit_config.CONDITION_LETTERS if c in present_conds]
+        x_order += [c for c in HYBRID_SWITCH_CONDS if c in present_conds]
+        x_order += [c for c in present_conds if c not in x_order]
+
         # Create stripplot
-        sns.stripplot(data=plot_df, x='test_condition', y='y_value', 
-                     hue='lab_id', jitter=True, dodge=True, 
-                     palette=lab_palette, ax=ax)
+        sns.stripplot(data=plot_df, x='test_condition', y='y_value',
+                     hue='lab_id', jitter=True, dodge=True,
+                     palette=lab_palette, ax=ax, order=x_order)
         
         # Per-condition bands: only for test conditions present in this plot's data.
         # Pcorrwbuh/Puncorrwbuh get no bands (power, not temperature or Q). Qcorrwbuh/Quncorrwbuh get Q bands.
@@ -24598,7 +25266,12 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
                             extra_bands.append((qset * (1 - fac), qset * (1 + fac), qset))
                 elif temp_quantity is not None:
                     if temp_half is not None:
-                        for setpoint in _stripplot_letter_setpoints(cond, letter_set_ids, temp_quantity):
+                        pid = profile_id
+                        if not pid and hp_label in unit_config.load_all_profiles():
+                            pid = hp_label
+                        for setpoint in _stripplot_letter_setpoints(
+                                cond, letter_set_ids, temp_quantity, rows=letter_rows,
+                                profile_id=pid, file_name=band_file_name):
                             extra_bands.append((setpoint - temp_half, setpoint + temp_half, setpoint))
                 elif is_q_param:
                     # Q (heating capacity): band = Qset ± mean_q_pct%, heating points only
@@ -24619,10 +25292,14 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
                     pid = profile_id
                     if not pid and hp_label in unit_config.load_all_profiles():
                         pid = hp_label
+                    # One heating band per letter, as before: the first heating
+                    # point's application picks a typed per-application capacity.
                     pdesign = get_pdesign_for_hp(
                         hp_for_design,
                         file_name=band_file_name,
                         profile_id=pid,
+                        application=_stripplot_heating_applications(
+                            letter_rows, pid, band_file_name, hp_for_design)[0],
                     )
                     if db_setpoint is not None and pdesign is not None:
                         _, qset = compute_ua_and_qset(pdesign, db_setpoint)
@@ -24638,8 +25315,10 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
                             and 'condition_set_id' in letter_rows.columns):
                         cool_rows = letter_rows[letter_rows['condition_set_id'].apply(
                             lambda v: unit_config.is_cooling_condition_set(v if pd.notna(v) else None))]
-                        if len(cool_rows):
-                            cool_row = cool_rows.iloc[0]
+                        # One band per cooling set present (fan coil, 18 °C):
+                        # each reads its own letter and its own design capacity.
+                        for _cool_set in dict.fromkeys(cool_rows['condition_set_id'].tolist()):
+                            cool_row = cool_rows[cool_rows['condition_set_id'] == _cool_set].iloc[0]
 
                             def _cell(col):
                                 v = cool_row.get(col) if col in cool_rows.columns else None
@@ -24654,7 +25333,9 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
                             }, test_condition=cond)
                             if load is not None and load > 0:
                                 fac = mean_q_pct / 100.0
-                                extra_bands.append((load * (1 - fac), load * (1 + fac), load))
+                                band = (load * (1 - fac), load * (1 + fac), load)
+                                if band not in extra_bands:
+                                    extra_bands.append(band)
                 elif ('mass' in y_param_lower and 'flow' in y_param_lower) or ('volume' in y_param_lower and 'flow' in y_param_lower) or y_param_lower.strip() in ('mass flow', 'volume flow', 'avg_mass_flow', 'avg_volume_flow'):
                     # Flow bands only for fixed-flow tests; match mass/volume to set value type.
                     is_mass_flow_param = 'mass' in y_param_lower and 'flow' in y_param_lower
@@ -24675,20 +25356,43 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
                     else:
                         cool_mask = pd.Series(False, index=cond_rows.index)
                     flow_sets = []
-                    if (~cool_mask).any() and (is_mass_flow_param or is_volume_flow_param) and not _entry_is_variable_flow(scatter_entry):
-                        flow_sets.append(get_flow_set_for_hp(hp_label, file_name=band_file_name, profile_id=scatter_entry.get('profile_id')))
+                    if (~cool_mask).any() and (is_mass_flow_param or is_volume_flow_param) and not _entry_is_variable_flow(scatter_entry) and not _entry_heating_flow_not_set(scatter_entry):
+                        # One band per distinct set among the heating points' applications;
+                        # with no typed per-application flow that is the single set, as before.
+                        for heat_app in _stripplot_heating_applications(
+                                cond_rows[~cool_mask], scatter_entry.get('profile_id'),
+                                band_file_name, hp_label):
+                            heat_set = get_flow_set_for_hp(
+                                hp_label, file_name=band_file_name,
+                                profile_id=scatter_entry.get('profile_id'), application=heat_app)
+                            if heat_set[1] is None:
+                                # Last: the flow computed from that application's capacity.
+                                _comp = unit_config.computed_heating_flow_set(
+                                    _entry_flow_profile(scatter_entry), heat_app)
+                                if _comp:
+                                    heat_set = (_comp['flow_type'], _comp['flow_set_value'])
+                            if heat_set not in flow_sets:
+                                flow_sets.append(heat_set)
                     if cool_mask.any() and (is_mass_flow_param or is_volume_flow_param):
-                        cool_row = cond_rows[cool_mask].iloc[0]
-                        cool_pid = cool_row.get('profile_id') if 'profile_id' in cond_rows.columns else None
-                        cool_file = cool_row.get('file_name') if 'file_name' in cond_rows.columns else None
-                        cft, cfv, _cool_why = _entry_cooling_flow_set({
-                            'file_name': str(cool_file) if cool_file is not None and pd.notna(cool_file) else band_file_name,
-                            'profile_id': (str(cool_pid).strip() if cool_pid is not None and pd.notna(cool_pid) and str(cool_pid).strip()
-                                           else scatter_entry.get('profile_id')),
-                            'hp_id': hp_label,
-                        })
-                        if cft:
-                            flow_sets.append((cft, cfv))
+                        # One band per cooling set present: an 18 °C point reads
+                        # cooling_flow_set_18 only, a fan-coil point the fan-coil flow.
+                        cool_all = cond_rows[cool_mask]
+                        for _cool_set in dict.fromkeys(cool_all['condition_set_id'].tolist()):
+                            cool_row = cool_all[cool_all['condition_set_id'] == _cool_set].iloc[0]
+                            cool_pid = cool_row.get('profile_id') if 'profile_id' in cond_rows.columns else None
+                            cool_file = cool_row.get('file_name') if 'file_name' in cond_rows.columns else None
+                            cft, cfv, _cool_why = _entry_cooling_flow_set({
+                                'file_name': str(cool_file) if cool_file is not None and pd.notna(cool_file) else band_file_name,
+                                'profile_id': (str(cool_pid).strip() if cool_pid is not None and pd.notna(cool_pid) and str(cool_pid).strip()
+                                               else scatter_entry.get('profile_id')),
+                                'hp_id': hp_label,
+                                'condition_set_id': _cool_set,
+                                # per_test cooling reads this row's own flow label.
+                                'flow_config': (cool_row.get('flow_config')
+                                                if 'flow_config' in cond_rows.columns else flow_config),
+                            })
+                            if cft and (cft, cfv) not in flow_sets:
+                                flow_sets.append((cft, cfv))
                     for flow_type, flow_set_value in flow_sets:
                         if flow_set_value is not None and mean_flow_pct >= 0:
                             if (is_mass_flow_param and (flow_type or '').lower() == 'mass') or (is_volume_flow_param and (flow_type or '').lower() == 'volume'):
@@ -24728,7 +25432,7 @@ def generate_stripplot(data, hp_label, flow_config, y_parameter, mean_db_k=0.6, 
         # Format title
         y_param_display = y_parameter.replace('_', ' ').title()
         display_unit = unit_label or hp_label
-        title = f'{y_param_display} - {unit_config.format_unit_flow_label(display_unit, flow_config)}'
+        title = f'{y_param_display} - {unit_config.format_unit_flow_label(display_unit, flow_config)}{title_suffix}'
         ax.set_title(title, fontsize=20, fontweight='bold')
         ax.set_xlabel('Test Condition', fontsize=18)
         ax.set_ylabel(y_param_display, fontsize=18)
@@ -25387,7 +26091,6 @@ def api_unit_design_save():
                 'display_name': str(data.get('display_name') or '').strip() or profile_id,
                 'unit_type': str(data.get('unit_type') or 'air_water').strip(),
                 'buh_power_cap_kw': None,
-                'wb_rule': 'db_minus_1k',
                 'hp_id_aliases': aliases,
                 'filename_patterns': patterns,
             }
@@ -25402,6 +26105,11 @@ def api_unit_design_save():
         profile['flow_mode'] = flow_mode
         profile['flow_type'] = flow_type or None
         profile['flow_set_value'] = flow_set_value
+        if flow_mode == 'variable':
+            # Variable flow: the per-application heating flows are cleared too.
+            for key in unit_config.FLOW_SET_APP_KEYS.values():
+                if key in profile:
+                    profile[key] = None
 
         path = unit_config.save_profile(profile, destination=destination)
         message = f'Saved {profile["profile_id"]}.'
@@ -25613,33 +26321,88 @@ def api_profiles_save():
             return jsonify({'success': False, 'message': 'profile_id required'})
         new_id = str(data.get('profile_id')).strip()
         data['profile_id'] = new_id
+        # Per-application capacity / flow and the 18 °C cooling pair are typed
+        # numbers like the single ones; an empty box is stored empty (None).
         for key in ('buh_power_cap_kw', 'pdesign_kw', 'flow_set_value', 'source_flow_set_value',
-                    'pdesignc_kw', 'cooling_flow_set_value'):
+                    'pdesignc_kw', 'cooling_flow_set_value') + unit_config.APPLICATION_PROFILE_KEYS:
             if key in data and data[key] not in (None, ''):
                 data[key] = float(data[key])
             elif key in data and data[key] == '':
                 data[key] = None
+        # The per-application heating and source flows follow flow_set_value and
+        # source_flow_set_value: this route does not clear them on a mode change.
         for key in ('default_climate', 'default_application', 'source_flow_mode', 'source_flow_type',
-                    'cooling_flow_mode', 'cooling_flow_type'):
+                    'cooling_flow_mode', 'cooling_flow_type', unit_config.COOLING_FLOW_TYPE_HT_KEY):
             if key in data and data[key] == '':
                 data[key] = None
-        # Air-to-water cooling design: typed, stored, not scored. Only variable or
-        # not-set mode clears the type and number; omitted keys stay as stored.
+        # Heating flow type per application: volume, mass or empty (None). A
+        # flow number needs its own column's type. The MT column is the single
+        # pdesign_kw / flow_type / flow_set_value / dp_set_bar (FLOW_TYPE_APP_KEYS
+        # and FLOW_SET_APP_KEYS map MT to them), so a flow_set_value needs
+        # flow_type. Omitted keys stay as stored.
+        for app_key, type_key in unit_config.FLOW_TYPE_APP_KEYS.items():
+            if type_key in data:
+                ftext = str(data[type_key] or '').strip().lower()
+                if ftext not in ('',) + unit_config.HEATING_FLOW_TYPES:
+                    return jsonify({'success': False,
+                                    'message': f'{type_key} must be volume, mass or empty'})
+                data[type_key] = ftext or None
+            flow_key = unit_config.FLOW_SET_APP_KEYS[app_key]
+            if (type_key in data and data.get(flow_key) is not None
+                    and not data.get(type_key)):
+                return jsonify({'success': False,
+                                'message': f'Choose volume or mass for the {app_key} flow'})
+        # Water-to-water source flow type per application: volume, mass or empty
+        # (None). A typed source flow number needs a type in its own column: the
+        # sent type, else the stored one. The MT column is the single
+        # source_flow_type / source_flow_set_value / dp_source_set_bar
+        # (SOURCE_FLOW_TYPE_APP_KEYS and SOURCE_FLOW_APP_KEYS map MT to them).
+        # Omitted keys stay as stored.
+        stored_src = unit_config.get_profile(original_id or new_id) or {}
+        for app_key, type_key in unit_config.SOURCE_FLOW_TYPE_APP_KEYS.items():
+            if type_key in data:
+                ftext = str(data[type_key] or '').strip().lower()
+                if ftext not in ('',) + unit_config.SOURCE_FLOW_TYPES:
+                    return jsonify({'success': False,
+                                    'message': f'{type_key} must be volume, mass or empty'})
+                data[type_key] = ftext or None
+            flow_key = unit_config.SOURCE_FLOW_APP_KEYS[app_key]
+            if data.get(flow_key) is None:
+                continue
+            col_type = data.get(type_key) if type_key in data else stored_src.get(type_key)
+            if not str(col_type or '').strip():
+                return jsonify({'success': False,
+                                'message': f'Choose volume or mass for the {app_key} source flow'})
+        # Air-to-water cooling design: typed and stored. Only variable or not-set
+        # mode clears the type and numbers; fixed and per_test keep them (a
+        # per_test row treated as fixed uses them). Omitted keys stay as stored.
         if 'cooling_flow_mode' in data:
             cmode = str(data.get('cooling_flow_mode') or '').strip().lower()
-            if cmode not in ('', 'fixed', 'variable'):
-                return jsonify({'success': False, 'message': 'cooling_flow_mode must be fixed, variable or empty'})
+            if cmode not in ('',) + unit_config.COOLING_FLOW_MODES:
+                return jsonify({'success': False,
+                                'message': 'cooling_flow_mode must be fixed, variable, per_test or empty'})
             data['cooling_flow_mode'] = cmode or None
-            if cmode != 'fixed':
+            if cmode not in ('fixed', 'per_test'):
                 data['cooling_flow_type'] = None
                 data['cooling_flow_set_value'] = None
-        if 'cooling_flow_type' in data and data['cooling_flow_type'] is not None:
-            ctype = str(data['cooling_flow_type']).strip().lower()
-            if ctype not in ('mass', 'volume'):
-                return jsonify({'success': False, 'message': 'cooling_flow_type must be mass, volume or empty'})
-            data['cooling_flow_type'] = ctype
+                data['cooling_flow_set_18'] = None
+                data[unit_config.COOLING_FLOW_TYPE_HT_KEY] = None
+        # LT type cooling_flow_type, HT type cooling_flow_type_ht: each its own
+        # key; neither is ever copied into the other.
+        for ckey in ('cooling_flow_type', unit_config.COOLING_FLOW_TYPE_HT_KEY):
+            if ckey in data and data[ckey] is not None:
+                ctype = str(data[ckey]).strip().lower()
+                if ctype not in ('mass', 'volume'):
+                    return jsonify({'success': False, 'message': f'{ckey} must be mass, volume or empty'})
+                data[ckey] = ctype
         if data.get('cooling_flow_set_value') is not None and not data.get('cooling_flow_type'):
             return jsonify({'success': False, 'message': 'Choose mass or volume for the cooling flow value'})
+        # HT: a typed cooling_flow_set_18 needs its own cooling_flow_type_ht (never
+        # the LT type). An omitted or empty HT flow needs no type.
+        if (data.get('cooling_flow_set_18') is not None
+                and not data.get(unit_config.COOLING_FLOW_TYPE_HT_KEY)):
+            return jsonify({'success': False,
+                            'message': 'Choose mass or volume for the HT cooling flow value'})
         # EN 14511-3 pump arrangement: only what was typed is stored. An empty field
         # is removed from the profile (unset), never written as a default.
         pump_clear = []
@@ -25697,16 +26460,38 @@ def api_profiles_save():
         # typed, never scaled. A positive number is stored as a float; an empty
         # field removes the key; zero, negative or text is refused. The source set
         # belongs to a water-to-water profile only. The cooling sink set is typed
-        # only with a fixed cooling flow; any other cooling mode removes it.
+        # only with a fixed or per_test cooling flow; variable or not set removes it.
         # Retired keys are dropped by save_profile. This is never results.dpfix.
         is_ww = str(data.get('unit_type') or '').strip() == 'water_water'
-        if 'cooling_flow_mode' in data and data.get('cooling_flow_mode') != 'fixed':
+        if 'cooling_flow_mode' in data and data.get('cooling_flow_mode') not in ('fixed', 'per_test'):
             data[unit_config.DP_COOLING_SET_KEY] = ''
-        for key in (unit_config.DP_SET_KEY, unit_config.DP_COOLING_SET_KEY,
-                    unit_config.DP_SOURCE_SET_KEY):
+            data[unit_config.DP_COOLING_HT_SET_KEY] = ''
+        # HT cooling keys: one that is empty here and empty (or absent) in the
+        # stored profile is dropped, so saving an LT-only profile adds no HT key.
+        # A stored HT value cleared in the form is still sent and cleared.
+        stored = unit_config.get_profile(original_id or new_id) or {}
+        for key in unit_config.COOLING_HT_PROFILE_KEYS:
+            if key in data and data[key] in (None, '') and stored.get(key) in (None, ''):
+                data.pop(key)
+        # Source column type and flow sent empty (a box cleared while the source
+        # flow is fixed) are removed from the file, like the source pressure.
+        for key in (tuple(unit_config.SOURCE_FLOW_TYPE_APP_KEYS.values())
+                    + tuple(unit_config.SOURCE_FLOW_APP_KEYS.values())):
+            if key in data and data[key] in (None, ''):
+                data.pop(key)
+                pump_clear.append(key)
+        source_dp_keys = ((unit_config.DP_SOURCE_SET_KEY,)
+                          + tuple(unit_config.DP_SOURCE_APP_KEYS.values()))
+        # DP_SET_KEY (dp_set_bar) is also the MT entry of DP_SET_APP_KEYS: each
+        # key is handled once. The form omits the heating sets while flow_mode
+        # is variable or not set, so a stored dp_set_bar survives then.
+        for key in dict.fromkeys((unit_config.DP_SET_KEY, unit_config.DP_COOLING_SET_KEY,
+                                  unit_config.DP_COOLING_HT_SET_KEY)
+                                 + source_dp_keys
+                                 + tuple(unit_config.DP_SET_APP_KEYS.values())):
             if key not in data:
                 continue
-            if key == unit_config.DP_SOURCE_SET_KEY and not is_ww:
+            if key in source_dp_keys and not is_ww:
                 data.pop(key)
                 continue
             raw = data[key]
@@ -25723,6 +26508,21 @@ def api_profiles_save():
                 return jsonify({'success': False,
                                 'message': f'{key} must be a positive pressure difference in bar or empty'})
             data[key] = num
+        # Retired MT heating keys (pdesign_mt_kw, flow_type_mt, flow_set_mt,
+        # dp_set_mt_bar): never read, never accepted, removed from the file
+        # when the stored profile has them.
+        for key in unit_config.RETIRED_HEATING_MT_KEYS:
+            data.pop(key, None)
+            if key in stored:
+                pump_clear.append(key)
+        # Retired MT source keys (source_flow_type_mt, source_flow_set_mt,
+        # dp_source_mt_bar): the MT source is the single source_flow_type /
+        # source_flow_set_value / dp_source_set_bar. Never read, never accepted,
+        # removed from the file when the stored profile has them.
+        for key in unit_config.RETIRED_SOURCE_MT_KEYS:
+            data.pop(key, None)
+            if key in stored:
+                pump_clear.append(key)
         if isinstance(data.get('filename_patterns'), str):
             data['filename_patterns'] = [p.strip() for p in data['filename_patterns'].split(',') if p.strip()]
         if isinstance(data.get('hp_id_aliases'), str):
@@ -25809,6 +26609,53 @@ def api_profiles_hybrid_switch_preview():
             'tfb_off': unit_config.resolve_hybrid_switch(profile, 'tfb_off'),
             'slice': f'{clim} / {appl}',
         })
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)})
+
+
+def _computed_flow_line(comp):
+    """``0.336 kg/s computed (11.25 kW, ΔT 8 K)`` for the profile form (mass only)."""
+    return (f"{comp['flow_set_value']:.3f} {comp['unit']} computed "
+            f"({comp['capacity_kw']:g} kW, ΔT {comp['delta_t_k']:g} K)")
+
+
+@app.route('/api/profiles/computed_flow_preview', methods=['POST'])
+def api_profiles_computed_flow_preview():
+    """Read-only: the flow computed for each empty flow box that qualifies.
+
+    Builds an in-memory profile from the form. Heating: LT / HT flow_set_<app>
+    from pdesign_<app>_kw with that column's own flow_type_<app>, MT
+    flow_set_value from pdesign_kw with flow_type, while the heating flow mode
+    is not variable (see ``unit_config.computed_heating_flow_set``). Cooling
+    (air-to-water): each pair in ``unit_config.COOLING_FLOW_CALC_PAIRS``.
+    Returns {flow_key: line}. Writes nothing; the number is never stored.
+    """
+    try:
+        data = request.get_json() or {}
+        profile = {k: data.get(k) for k in (
+            'unit_type', 'flow_mode', 'cooling_flow_mode', 'cooling_flow_type',
+            unit_config.COOLING_FLOW_TYPE_HT_KEY)}
+        for app_key in ('LT', 'MT', 'HT'):
+            for key in unit_config.HEATING_FLOW_CALC_PAIRS[app_key]:
+                profile[key] = data.get(key)
+            profile[unit_config.FLOW_TYPE_APP_KEYS[app_key]] = data.get(
+                unit_config.FLOW_TYPE_APP_KEYS[app_key])
+        for pair in unit_config.COOLING_FLOW_CALC_PAIRS.values():
+            for key in pair:
+                profile[key] = data.get(key)
+        lines = {}
+        heating_open = str(profile.get('flow_mode') or '').strip().lower() != 'variable'
+        if heating_open:
+            heating_id = unit_config.get_default_condition_set_id()
+            for app_key in ('LT', 'MT', 'HT'):
+                comp = unit_config.computed_heating_flow_set(profile, app_key, heating_id)
+                if comp:
+                    lines[comp['flow_key']] = _computed_flow_line(comp)
+        for cid in unit_config.COOLING_CONDITION_SET_IDS:
+            comp = unit_config.computed_cooling_flow_set(profile, cid)
+            if comp:
+                lines[comp['flow_key']] = _computed_flow_line(comp)
+        return jsonify({'success': True, 'lines': lines})
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
 

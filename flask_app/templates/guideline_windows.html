@@ -65,10 +65,23 @@
   #gwTable th.gw-freeze-8, #gwTable td.gw-freeze-8 { left: var(--gw-left-8, 0px); }
   #gwTable th.gw-freeze-9, #gwTable td.gw-freeze-9 { left: var(--gw-left-9, 0px); }
   #gwTable th.gw-freeze-10, #gwTable td.gw-freeze-10 { left: var(--gw-left-10, 0px); }
-  /* The last frozen column carries the edge against the score columns. */
-  #gwTable th.gw-freeze-10, #gwTable td.gw-freeze-10, #gwTable th.gw-freeze-entry {
+  /* The last column that is actually frozen carries the edge. On a narrow
+     window that is no longer Kind: the script drops columns from the right
+     until a gutter remains, and moves this edge with them. */
+  #gwTable th.gw-freeze-edge, #gwTable td.gw-freeze-edge,
+  #gwTable th.gw-freeze-entry {
     box-shadow: 4px 0 6px -4px rgba(0, 0, 0, 0.25);
   }
+  /* File names and profile ids are the columns that eat a small window.
+     The clip is an inner block with a fixed width: a max-width on the cell
+     alone does not stop the table from growing to the full text. */
+  #gwTable th.gw-file, #gwTable td.gw-file { width: 12rem; max-width: 12rem; }
+  #gwTable th.gw-profile, #gwTable td.gw-profile { max-width: 8rem; }
+  #gwTable .gw-clip-text {
+    display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #gwTable td.gw-file .gw-clip-text { width: 12rem; max-width: 12rem; }
+  #gwTable td.gw-profile .gw-clip-text { max-width: 8rem; }
   /* The three mean-deviation groups behind one display-only checkbox, off on
      every load (the Period Statistics `Show split spans` pattern). Whole
      groups go, header cell included, so no `colspan` has to be recounted. The
@@ -213,7 +226,7 @@
         <th rowspan="2">Note</th>
       </tr>
       <tr class="gw-cols">
-        <th id="gwHdrIndex">#</th><th>File</th><th>Data set</th><th>Test</th><th>Profile</th><th>HP</th>
+        <th id="gwHdrIndex">#</th><th class="gw-file">File</th><th>Data set</th><th>Test</th><th class="gw-profile">Profile</th><th>HP</th>
         <th id="gwHdrCop">COP dataset</th>
         <th>Start s</th><th>End s</th><th>Duration (h)</th><th>Kind</th>
         <th>D1 start</th><th>D1 end</th><th>D2 start</th><th>D2 end</th>
@@ -341,7 +354,9 @@
 {% block extra_js %}
 <script type="application/json" id="gwPreselected">{{ (preselected_rowids or []) | tojson }}</script>
 <script>
-  var GW_FREEZE_COLS = 11;       // the Entry block: # through Kind, frozen left
+  var GW_FREEZE_COLS = 11;       // the Entry block: # through Kind, frozen left when it fits
+  var GW_FREEZE_MIN = 1;         // # stays; columns to its right can scroll on a narrow window
+  var GW_SCROLL_GUTTER = 240;    // px left free so sideways scroll can still move
   var _gwPreselected = JSON.parse(document.getElementById('gwPreselected').textContent || '[]');
   var _gwSelector = null;        // the rowids the table was loaded with (null = whole database)
   var _gwLoaded = false;
@@ -367,6 +382,27 @@
                   parent_tsup_band: 0.5, parent_tmean_band: 0.5, parent_q_band: 5 };
 
   function gwStatus(text) { document.getElementById('gwStatus').textContent = text; }
+
+  var _gwWorkTimer = null;
+  function gwStopWorkClock() {
+    if (_gwWorkTimer) { clearInterval(_gwWorkTimer); _gwWorkTimer = null; }
+  }
+  function gwFmtElapsed(ms) {
+    var sec = Math.max(0, Math.floor(ms / 1000));
+    var m = Math.floor(sec / 60);
+    sec = sec % 60;
+    if (m <= 0) { return sec + ' s'; }
+    return m + ' min ' + (sec < 10 ? '0' : '') + sec + ' s';
+  }
+  /** Rewrite the status once a second. A large sheet has no finer progress. */
+  function gwStartWorkClock(write) {
+    gwStopWorkClock();
+    var t0 = Date.now();
+    write(gwFmtElapsed(0));
+    _gwWorkTimer = setInterval(function () {
+      write(gwFmtElapsed(Date.now() - t0));
+    }, 1000);
+  }
 
   /** Name the HTTP status when a reply will not parse, instead of "Invalid JSON from server". */
   async function gwReadJson(resp) {
@@ -399,6 +435,18 @@
     if (cls) { td.className = cls; }
     td.textContent = text;
     if (title) { td.title = title; }
+    return td;
+  }
+
+  /** File and profile: the full text stays on the tooltip, the cell stays narrow. */
+  function gwClipCell(text, cls) {
+    var td = document.createElement('td');
+    td.className = cls;
+    if (text) { td.title = text; }
+    var span = document.createElement('span');
+    span.className = 'gw-clip-text';
+    span.textContent = text;
+    td.appendChild(span);
     return td;
   }
 
@@ -705,19 +753,19 @@
     var dpWhat = 'sink pressure difference, sign removed, bar';
     var dpsWhat = 'source pressure difference, sign removed, bar';
     var dpNa = ' Empty with the reason when the unit has no dp_set_bar, the row is variable flow, or the sheet has no Pressure difference.';
-    var dpsNa = ' Water-to-water only. Empty with the reason when the unit is not water-to-water, the source flow is not fixed, there is no dp_source_set_bar, or the sheet has no Pressure difference_source.';
+    var dpsNa = ' Water-to-water only. Empty with the reason when the unit is not water-to-water, the source flow is not fixed, there is no source pressure set for the row application (dp_source_<app>_bar; MT falls back to dp_source_set_bar), or the sheet has no Pressure difference_source.';
     setTitle('gwHdrHDp', 'Share of samples in the saved H window outside dp_set_bar ±' + dpBand + ' % (fixed flow only); ' + dpWhat + '.' + dpNa);
     setTitle('gwHdrEqDp', 'Same check on the saved equilibrium window (±' + dpBand + ' %); ' + dpWhat + '.' + dpNa);
     setTitle('gwHdrEvalDp', 'Same check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock) (±' + dpBand + ' %); ' + dpWhat + '.' + dpNa);
-    setTitle('gwHdrHDps', 'Share of samples in the saved H window outside dp_source_set_bar ±' + dpBand + ' % (fixed source flow only); ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrHDps', 'Share of samples in the saved H window outside the source pressure set for the row application ±' + dpBand + ' % (fixed source flow only); ' + dpsWhat + '.' + dpsNa);
     setTitle('gwHdrEqDps', 'Same source check on the saved equilibrium window (±' + dpBand + ' %); ' + dpsWhat + '.' + dpsNa);
     setTitle('gwHdrEvalDps', 'Same source check on Eval (water-to-water: the saved evaluation clock) (±' + dpBand + ' %); ' + dpsWhat + '.' + dpsNa);
     setTitle('gwHdrHMeanDp', 'Saved H window: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + '. Table 4 has no mean cell, so the individual width is used (fixed flow only).');
     setTitle('gwHdrEqMeanDp', 'Saved equilibrium window: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + ' (fixed flow only).');
     setTitle('gwHdrEvalMeanDp', 'Eval: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + ' (fixed flow only).');
-    setTitle('gwHdrHMeanDps', 'Saved H window: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
-    setTitle('gwHdrEqMeanDps', 'Saved equilibrium window: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
-    setTitle('gwHdrEvalMeanDps', 'Eval: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrHMeanDps', 'Saved H window: mean |Δp| source against the source pressure set for the row application, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEqMeanDps', 'Saved equilibrium window: mean |Δp| source against the source pressure set for the row application, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEvalMeanDps', 'Eval: mean |Δp| source against the source pressure set for the row application, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
     setTitle('gwHdrEvalDpAbs', 'Eval mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
     setTitle('gwHdrEval0DpAbs', 'Eval0 mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
     setTitle('gwHdrEqDpAbs', 'Saved equilibrium window, mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
@@ -740,7 +788,7 @@
     setTitle('gwHdrEval0TinsAbs', 'Eval0 mean source inlet °C: the mean of T_in_source. Not a deviation. Water-to-water does not slide, so this stays empty there with the does-not-slide reason.' + tinsNa);
     setTitle('gwHdrEqTinsAbs', 'Saved equilibrium window, mean source inlet °C: the mean of T_in_source. Not a deviation.' + tinsNa);
     // Water-to-water source flow (Table 4, liquid heat source, footnote d).
-    var sflWhat = 'liquid heat source flow: volume flow_source (m³/h) or mass flow_source (kg/s), whichever source_flow_type names, against source_flow_set_value (not the sink flow)';
+    var sflWhat = 'liquid heat source flow: volume flow_source (m³/h) or mass flow_source (kg/s), whichever the source flow type of the row application names, against the source flow set of that application (source_flow_type_<app> / source_flow_set_<app>; MT falls back to source_flow_type / source_flow_set_value; never computed; not the sink flow)';
     var sflNa = ' Water-to-water with a fixed source flow only, heating and cooling rows alike; empty with the reason on air-to-water and hybrid rows, a variable source flow, a missing source flow type or set, or when the sheet has no such column.';
     setTitle('gwHdrHSfl', 'Share of samples in the saved H window outside ±' + _gwMeta.h_flow_pct_band + ' % of set; ' + sflWhat + '.' + sflNa);
     setTitle('gwHdrEqSfl', 'Same source flow check on the saved equilibrium window (±' + _gwMeta.h_flow_pct_band + ' % of set); ' + sflWhat + '.' + sflNa);
@@ -818,10 +866,10 @@
       // `#`, not rowid: the same number this entry has on Mean Values and
       // Deviations. Filters hide rows, so it never renumbers.
       tr.appendChild(gwCell(r.index === null || r.index === undefined ? '' : r.index, 'gw-num'));
-      tr.appendChild(gwCell(r.file_name || ''));
+      tr.appendChild(gwClipCell(r.file_name || '', 'gw-file'));
       tr.appendChild(gwCell(r.data_set === null || r.data_set === undefined ? '' : r.data_set, 'gw-num'));
       tr.appendChild(gwCell(r.test_cond || ''));
-      tr.appendChild(gwCell(r.profile_id || ''));
+      tr.appendChild(gwClipCell(r.profile_id || '', 'gw-profile'));
       tr.appendChild(gwCell(r.hp_id === null || r.hp_id === undefined ? '' : r.hp_id));
       tr.appendChild(gwCell(r.cop_dataset || ''));
       tr.appendChild(gwCell(gwSeconds(r.start_time), 'gw-num'));
@@ -1012,34 +1060,96 @@
       if (r.delta_cop_walk) { dcopTd.appendChild(gwTraceButton(r)); }
       tr.appendChild(dcopTd);
       tr.appendChild(gwCell(r.note || '', 'gw-note'));
-      // The Entry block stays put while the score columns scroll sideways.
-      for (var c = 0; c < GW_FREEZE_COLS && c < tr.children.length; c++) {
-        tr.children[c].classList.add('gw-freeze', 'gw-freeze-' + c);
-      }
       body.appendChild(tr);
     });
     document.getElementById('gwTable').style.display = rows.length ? '' : 'none';
     gwSyncFreeze();
   }
 
-  /** Left offsets of the frozen Entry block, measured once from the header row
-   *  and handed to CSS as variables: one write per column, not one per cell.
-   *  The same trick keeps the second header row under the first one. */
+  function gwClearFreezeMark(cell) {
+    if (!cell) { return; }
+    cell.classList.remove('gw-freeze', 'gw-freeze-edge', 'gw-freeze-entry');
+    for (var k = 0; k < GW_FREEZE_COLS; k++) {
+      cell.classList.remove('gw-freeze-' + k);
+    }
+  }
+
+  /** Left offsets of the frozen Entry block, measured from the header row and
+   *  handed to CSS as variables: one write per column, not one per cell.
+   *  The same trick keeps the second header row under the first one.
+   *
+   *  All eleven Entry columns stay frozen when they leave a gutter. On a small
+   *  window they do not: columns drop from the right (Kind first) until
+   *  GW_SCROLL_GUTTER pixels of the table can still move sideways. The Entry
+   *  group header is split the same way, because one sticky colspan would
+   *  stay as wide as all eleven columns and cover that gutter. */
   function gwSyncFreeze() {
     var table = document.getElementById('gwTable');
     var groups = table && table.querySelector('thead tr.gw-groups');
     var cols = table && table.querySelector('thead tr.gw-cols');
+    var scroll = document.getElementById('gwTableScroll');
     if (!table || !groups || !cols) { return; }
-    // Mark the header cells of the Entry block the same way the rows are marked.
-    if (groups.children.length) { groups.children[0].classList.add('gw-freeze', 'gw-freeze-entry'); }
-    for (var h = 0; h < GW_FREEZE_COLS && h < cols.children.length; h++) {
-      cols.children[h].classList.add('gw-freeze', 'gw-freeze-' + h);
+
+    var nAvail = Math.min(GW_FREEZE_COLS, cols.children.length);
+    var widths = [];
+    for (var m = 0; m < nAvail; m++) {
+      widths.push(cols.children[m].getBoundingClientRect().width);
     }
+    var nFreeze = nAvail;
+    // A hidden table reports 0. Keep the full block; the next show remeasures.
+    if (widths.length && widths[0] > 0) {
+      var avail = scroll ? scroll.clientWidth : window.innerWidth;
+      var budget = Math.max(160, avail - GW_SCROLL_GUTTER);
+      var sum = 0;
+      for (var s = 0; s < widths.length; s++) { sum += widths[s]; }
+      while (nFreeze > GW_FREEZE_MIN && sum > budget) {
+        nFreeze--;
+        sum -= widths[nFreeze];
+      }
+    }
+
+    var entry = groups.children[0];
+    gwClearFreezeMark(entry);
+    entry.colSpan = nFreeze;
+    groups.children[0].classList.add('gw-freeze', 'gw-freeze-entry');
+    groups.children[0].classList.add('gw-freeze-edge');
+    var restN = GW_FREEZE_COLS - nFreeze;
+    var extra = groups.querySelector('th.gw-entry-rest');
+    if (restN > 0) {
+      if (!extra) {
+        extra = document.createElement('th');
+        extra.className = 'gw-entry-rest';
+        extra.title = 'These entry columns scroll with the table, so a narrow window can still move sideways.';
+        groups.children[0].insertAdjacentElement('afterend', extra);
+      }
+      extra.colSpan = restN;
+    } else if (extra) {
+      extra.remove();
+    }
+
+    for (var h = 0; h < nAvail; h++) {
+      gwClearFreezeMark(cols.children[h]);
+      if (h < nFreeze) {
+        cols.children[h].classList.add('gw-freeze', 'gw-freeze-' + h);
+        if (h === nFreeze - 1) { cols.children[h].classList.add('gw-freeze-edge'); }
+      }
+    }
+    var bodyRows = table.querySelectorAll('tbody tr');
+    for (var r = 0; r < bodyRows.length; r++) {
+      var tr = bodyRows[r];
+      for (var c = 0; c < nAvail && c < tr.children.length; c++) {
+        gwClearFreezeMark(tr.children[c]);
+        if (c < nFreeze) {
+          tr.children[c].classList.add('gw-freeze', 'gw-freeze-' + c);
+          if (c === nFreeze - 1) { tr.children[c].classList.add('gw-freeze-edge'); }
+        }
+      }
+    }
+
     var left = 0;
-    var cells = cols.querySelectorAll('th.gw-freeze');
-    for (var i = 0; i < cells.length; i++) {
+    for (var i = 0; i < nFreeze; i++) {
       table.style.setProperty('--gw-left-' + i, left + 'px');
-      left += cells[i].getBoundingClientRect().width;
+      left += widths[i] || 0;
     }
     table.style.setProperty('--gw-header-row-height',
                             groups.getBoundingClientRect().height + 'px');
@@ -1262,7 +1372,7 @@
       + '<table class="table table-sm table-striped mb-0"><thead class="thead-light">'
       + '<tr><th>file</th><th class="text-right">to compute</th><th class="text-right">already stored</th></tr>'
       + '</thead><tbody>' + list + '</tbody></table></div>'
-      + '<p class="gw-help mt-2">This reads Plotdaten and can take a while on a large list. It writes '
+      + '<p class="gw-help mt-2">This reads Plotdaten. A large sheet can take several minutes, and the status line stays on that file until it finishes. A clock on that line keeps counting, so the page does not look frozen. It writes '
       + 'the stored scores only — it does <b>not</b> propose or save clocks, and it does not change the '
       + 'parent Deviations. Clocks are saved on <b>Cycle Extract</b>.</p>';
     btn.style.display = '';
@@ -1278,32 +1388,41 @@
     _gwComputeBusy = true;
     gwComputeButtons(true);
     var computed = 0, failed = [];
-    for (var i = 0; i < files.length; i++) {
-      var f = files[i];
-      gwStatus('File ' + (i + 1) + ' of ' + files.length + ': ' + f.file_name
-        + ' — working. Stored so far: ' + computed
-        + (failed.length ? (', failed ' + failed.length) : '')
-        + '. This line updates when the file finishes (a large sheet can take a minute).');
-      await new Promise(function (resolve) { setTimeout(resolve, 0); });
-      var d;
-      try {
-        var resp = await fetch('/api/guideline_windows/compute_scores', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ file_name: f.file_name })
+    try {
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        var fileNo = i + 1;
+        var name = f.file_name;
+        gwStartWorkClock(function (elapsed) {
+          gwStatus('File ' + fileNo + ' of ' + files.length + ': ' + name
+            + ' — still working, ' + elapsed
+            + '. The page is not frozen; this clock keeps moving until the file finishes. Leave this tab open. '
+            + 'Stored so far: ' + computed
+            + (failed.length ? (', failed ' + failed.length) : '') + '.');
         });
-        d = await gwReadJson(resp);
-      } catch (err) {
-        d = { success: false, message: String(err) };
+        await new Promise(function (resolve) { setTimeout(resolve, 0); });
+        var d;
+        try {
+          var resp = await fetch('/api/guideline_windows/compute_scores', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file_name: name })
+          });
+          d = await gwReadJson(resp);
+        } catch (err) {
+          d = { success: false, message: String(err) };
+        }
+        if (!d.success) {
+          failed.push(name + ' — ' + (d.message || 'failed'));
+        } else {
+          computed += d.computed || 0;
+          (d.failed || []).forEach(function (why) { failed.push(why); });
+        }
       }
-      if (!d.success) {
-        failed.push(f.file_name + ' — ' + (d.message || 'failed'));
-      } else {
-        computed += d.computed || 0;
-        (d.failed || []).forEach(function (why) { failed.push(why); });
-      }
+    } finally {
+      gwStopWorkClock();
+      _gwComputeBusy = false;
+      gwComputeButtons(false);
     }
-    _gwComputeBusy = false;
-    gwComputeButtons(false);
     var msg = 'Done: scores stored for ' + computed + ' entry(s) over ' + files.length + ' file(s).';
     if (failed.length) {
       msg += ' ' + failed.length + ' file(s) failed: ' + failed.slice(0, 5).join('; ')

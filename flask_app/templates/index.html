@@ -2918,17 +2918,34 @@
                 addCell(hybridMethod, 'col-select');
                 const climate = optionSelect(v.climate, ['', 'Average', 'Warmer', 'Colder']); climate.dataset.key = 'climate'; addCell(climate, 'col-climate');
                 const application = optionSelect(v.application, ['', 'LT', 'MT', 'HT']); application.dataset.key = 'application'; addCell(application, 'col-select');
+                if (v.is_cooling) {
+                    // Cooling file only: LT fan coil (default) or HT 18 °C outlet. Heating rows get no choice.
+                    const coolSet = document.createElement('select');
+                    coolSet.className = 'form-control form-control-sm mt-1';
+                    coolSet.dataset.key = 'condition_set_id';
+                    coolSet.title = 'Cooling condition set: LT, fan coil (outlet 7 °C at A) or HT, 18 °C outlet (letter A only)';
+                    [['ecodesign_cooling_fan_coil', 'LT, fan coil'], ['ecodesign_cooling_18', 'HT, 18 °C']].forEach(([val, txt]) => {
+                        const opt = document.createElement('option');
+                        opt.value = val;
+                        opt.textContent = txt;
+                        coolSet.appendChild(opt);
+                    });
+                    coolSet.value = v.condition_set_id === 'ecodesign_cooling_18'
+                        ? 'ecodesign_cooling_18' : 'ecodesign_cooling_fan_coil';
+                    tr.lastElementChild.appendChild(coolSet);
+                }
                 const flowCfg = flowSelect(v.flow_config); flowCfg.dataset.key = 'flow_config'; addCell(flowCfg, 'col-select');
                 const labId = input(v.lab_id, 'number'); labId.dataset.key = 'lab_id'; addCell(labId, 'col-compact');
                 const hpId = input(v.hp_id, 'number'); hpId.dataset.key = 'hp_id'; addCell(hpId, 'col-compact');
-                const indicator = input(v.indicator || 'Pelec');
+                const indicator = input(v.indicator);
                 indicator.dataset.key = 'indicator';
                 indicator.title = 'Optional reminder of how the cycle start was chosen (e.g. Pelec)';
-                indicator.placeholder = 'Pelec';
+                indicator.placeholder = 'Pelec, dT';
                 addCell(indicator, 'col-text');
                 const notes = input(v.notes);
                 notes.dataset.key = 'notes';
                 notes.title = 'Optional reminder (e.g. drop or ramp). Not required for Period Statistics';
+                notes.placeholder = 'drop, ramp';
                 addCell(notes, 'col-text');
                 const copDs = yesNoSelect(v.cop_dataset); copDs.dataset.key = 'cop_dataset'; addCell(copDs, 'col-cop');
 
@@ -2943,6 +2960,10 @@
                 const data = await res.json();
                 if (!data.success) {
                     showReviewNewEntriesError(data.message || 'Failed to load preview');
+                    return;
+                }
+                // Nothing left to review (e.g. rows were deleted): keep the modal closed.
+                if (!Array.isArray(data.entries) || data.entries.length === 0) {
                     return;
                 }
                 window._reviewProfiles = data.profiles || [];

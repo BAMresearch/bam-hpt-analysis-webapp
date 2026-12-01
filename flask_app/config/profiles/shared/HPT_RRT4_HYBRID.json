@@ -1,6 +1,6 @@
 {
   "profile_id": "HPT_RRT4_HYBRID",
-  "display_name": "HPT hybrid air-to-water placeholder (individual test)",
+  "display_name": "HPT RRT4, hybrid air-to-water",
   "unit_type": "hybrid_air_water",
   "buh_power_cap_kw": null,
   "pdesign_kw": null,
@@ -15,5 +15,7 @@
   "notes": "Public placeholder for the HPT individual test on a hybrid heat pump. Fill pdesign / flow set / BUH cap when the unit is confirmed. Export files with the prefix HPT_RRT4_HYBRID_ so they resolve to this profile; no hp_id alias on purpose. Set climate and application per test (no BAM Average/MT default).",
   "flow_mode": "per_test",
   "wb_rule": "db_minus_1k",
-  "owner": "HPT"
+  "owner": "HPT",
+  "pump_arrangement": "integrated",
+  "pump_type": "glandless"
 }

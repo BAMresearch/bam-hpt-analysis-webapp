@@ -1,6 +1,6 @@
 {
   "profile_id": "HPT_RRT6_STAGED",
-  "display_name": "HPT capacity-staged heat pump placeholder (individual test)",
+  "display_name": "HPT RRT6, capacity-staged air-to-water",
   "unit_type": "air_water",
   "buh_power_cap_kw": null,
   "pdesign_kw": null,
@@ -15,5 +15,7 @@
   "notes": "Public placeholder for the HPT individual test on a capacity-staged (non-inverter) heat pump. unit_type is air_water until the source medium is confirmed; staging means on/off cycling is expected, so cycle classification matters more than for modulating units. Export files with the prefix HPT_RRT6_STAGED_ so they resolve to this profile; no hp_id alias on purpose. Set climate and application per test (no BAM Average/MT default).",
   "flow_mode": "per_test",
   "wb_rule": "db_minus_1k",
-  "owner": "HPT"
+  "owner": "HPT",
+  "pump_arrangement": "integrated",
+  "pump_type": "glandless"
 }
