@@ -281,7 +281,9 @@ def normalize_dataframe(
         # Recovery sentence when the sheet belongs to another workbook; the sheet must not be written.
         "wrong_workbook": _wrong_workbook_message(df, mapping),
     }
-    out = pd.DataFrame(index=df.index)
+    # Columns are collected and joined once. Assigning them one by one fragments the
+    # frame, and pandas then prints a PerformanceWarning for every extra column.
+    pieces: dict[str, pd.Series] = {}
     used_sources: set[str] = set()
 
     # Targets whose all-empty version would read as a measurement (mass flow, corrected Q/P,
@@ -323,12 +325,12 @@ def normalize_dataframe(
             report["fills"].append(f"kept empty optional {actual}->{target} (all-NaN)")
 
         # e.g. Backup heater → BUH only if Virtual Back-up did not already fill
-        if colmap.get("fill_if_target_missing") and target in out.columns:
-            if out[target].notna().any():
+        if colmap.get("fill_if_target_missing") and target in pieces:
+            if pieces[target].notna().any():
                 report["fills"].append(f"skipped {source}->{target} (already present)")
                 continue
 
-        out[target] = series
+        pieces[target] = series
         report["renames"][actual] = target
 
     # Passthrough unmapped (optional extras)
@@ -337,12 +339,18 @@ def normalize_dataframe(
         for c in df.columns:
             if c in used_sources:
                 continue
-            if c in out.columns:
+            if c in pieces:
                 continue
             if _norm_key(c) in drop:
                 continue
             # Avoid colliding with targets already taken
-            out[c] = df[c]
+            pieces[c] = df[c]
+
+    if pieces:
+        out = pd.concat(pieces, axis=1)
+        out = out.reindex(df.index)
+    else:
+        out = pd.DataFrame(index=df.index)
 
     # Fixed value on every data row (cooling map: duty = cooling). Overrides a sheet column of that name.
     for name, value in (mapping.get("constant_columns") or {}).items():
