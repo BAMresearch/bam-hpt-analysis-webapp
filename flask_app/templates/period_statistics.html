@@ -201,7 +201,7 @@
           <th class="pstat-freeze pstat-freeze-10">COP Dataset</th>
           <th class="pstat-freeze pstat-freeze-11">clocks</th>
           {% for col in stat_columns %}
-            <th class="mono text-right{% if col.split %} pstat-split{% endif %}" title="{{ col.key }}">{{ col.label.split(' ', 1)[1] if ' ' in col.label else col.label }}</th>
+            <th class="mono text-right{% if col.split %} pstat-split{% endif %}" title="{{ col.key }}{% if col.title %} — {{ col.title }}{% endif %}">{{ col.label.split(' ', 1)[1] if ' ' in col.label else col.label }}</th>
           {% endfor %}
         </tr>
       </thead>

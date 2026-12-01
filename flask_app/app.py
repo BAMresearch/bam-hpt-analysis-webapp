@@ -1658,8 +1658,7 @@ def calculate_derived_quantities(df):
             df_calc['abs_pressure_difference'] = df_calc['Pressure difference'].abs()
             print(f"Applied absolute pressure difference")
         
-        # Convert from Pa to bar
-        df_calc['abs_pressure_difference'] = df_calc['abs_pressure_difference'] / 100000
+        # The stored column is already bar (import writes kPa × 0.01): no scaling.
         print(f"Calculated abs_pressure_difference: {df_calc['abs_pressure_difference'].iloc[0] if len(df_calc) > 0 else 'N/A'}")
     else:
         print("Missing columns for abs_pressure_difference calculation")
@@ -1730,7 +1729,7 @@ def create_notebook_style_plot(selected_records):
             'Heating Capacity (without corr)': 'Heating Capacity (without corr) [kW]',
             'Electric Power Input (corrected)': 'Electric Power Input (corrected) [kW]',
             'Electric Power Input (without correction)': 'Electric Power Input (without correction) [kW]',
-            'Pressure difference': 'Pressure difference [Pa]',
+            'Pressure difference': 'Pressure difference [bar]',
             'volume flow': 'Volume flow [L/h]'
         }
         
@@ -2540,7 +2539,8 @@ def analysis_window_means(df_window, file_name, lab_corr_missing=None, notices=N
         df_window['adjusted_pressure_difference'] = df_window['Pressure difference'].abs()
     avg_adj_dp = df_window['adjusted_pressure_difference'].mean()
 
-    # Calculate hydraulic power
+    # Hydraulic power in W: volume flow [m³/h] / 3600 × |Δp| [bar] × 100000.
+    # The stored column is bar; × 100000 turns bar into Pa so the product is W.
     df_window['P_hyd'] = ((df_window['volume flow'] / 3600) * df_window['adjusted_pressure_difference'] * 100000).abs()
     avg_P_hyd = df_window['P_hyd'].mean()
 
@@ -4906,8 +4906,7 @@ def calculate_derived_quantities(df):
             df_calc['abs_pressure_difference'] = df_calc['Pressure difference'].abs()
             print(f"Applied absolute pressure difference")
         
-        # Convert from Pa to bar
-        df_calc['abs_pressure_difference'] = df_calc['abs_pressure_difference'] / 100000
+        # The stored column is already bar (import writes kPa × 0.01): no scaling.
         print(f"Calculated abs_pressure_difference: {df_calc['abs_pressure_difference'].iloc[0] if len(df_calc) > 0 else 'N/A'}")
     else:
         print("Missing columns for abs_pressure_difference calculation")
@@ -7722,6 +7721,192 @@ def _entry_is_variable_flow(entry_dict, flow_config=None):
     return fc in ('var', 'variable')
 
 
+# Pressure difference, sink ('dp') and water-to-water source ('dps'). Both
+# stored columns are bar (import writes the template's kPa × 0.01), and both
+# profile sets are bar, so samples and set are compared as they are: no scaling.
+DP_SINK_COLUMN = 'Pressure difference'
+DP_SOURCE_COLUMN = 'Pressure difference_source'
+DP_COLUMNS = {'dp': DP_SINK_COLUMN, 'dps': DP_SOURCE_COLUMN}
+DP_NO_SOURCE_SET = 'no source pressure-difference set for this unit'
+DP_NO_COOLING_SET = 'no cooling pressure-difference set for this unit (dp_cooling_set_bar)'
+DP_NOT_WATER_WATER = 'not a water-to-water unit — there is no source pressure difference'
+
+
+def _entry_profile_or_none(entry):
+    entry = entry or {}
+    try:
+        profile, _reason = unit_config.resolve_profile(
+            file_name=entry.get('file_name'),
+            hp_id=entry.get('hp_id'),
+            profile_id=entry.get('profile_id'),
+        )
+    except Exception:
+        profile = None
+    return profile
+
+
+def _entry_dp_set_bar(entry):
+    """``(set_bar or None, reason)`` for the sink pressure-difference check.
+
+    Both sets are bar, the unit of the stored column ``Pressure difference``.
+    A heating or hybrid row uses ``dp_set_bar``, read only when ``flow_mode`` is
+    fixed; it never reads the cooling set. A cooling row uses
+    ``dp_cooling_set_bar``, read only when ``cooling_flow_mode`` is fixed; it
+    never reads ``dp_set_bar``. A variable-flow row and a row with no set are
+    n/a with the reason. ``results.dpfix`` is not consulted.
+    """
+    entry = entry or {}
+    profile = _entry_profile_or_none(entry)
+    if _entry_is_cooling(entry):
+        mode = str((profile or {}).get('cooling_flow_mode') or '').strip().lower()
+        if mode == 'variable':
+            return None, 'variable-flow test — pressure % is not scored'
+        if mode != 'fixed':
+            return None, 'no fixed cooling flow — pressure % is not scored'
+        set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_COOLING_SET_KEY)
+        if set_bar is None:
+            return None, DP_NO_COOLING_SET
+        return set_bar, ''
+    if _entry_is_variable_flow(entry):
+        return None, 'variable-flow test — pressure % is not scored'
+    set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_SET_KEY)
+    if set_bar is None:
+        return None, 'no pressure-difference set for this unit'
+    return set_bar, ''
+
+
+def _entry_dp_source_set_bar(entry):
+    """``(set_bar or None, reason)`` for the source pressure-difference check.
+
+    Water-to-water only, and only when the profile's ``source_flow_mode`` is
+    fixed. The set is ``dp_source_set_bar``, in bar, the unit of the stored
+    column ``Pressure difference_source``.
+    """
+    profile = _entry_profile_or_none(entry)
+    if str((profile or {}).get('unit_type') or '').strip() != 'water_water':
+        return None, DP_NOT_WATER_WATER
+    mode = str((profile or {}).get('source_flow_mode') or '').strip().lower()
+    if mode == 'variable':
+        return None, 'variable source flow — source pressure % is not scored'
+    if mode != 'fixed':
+        return None, 'no fixed source flow — source pressure % is not scored'
+    set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_SOURCE_SET_KEY)
+    if set_bar is None:
+        return None, DP_NO_SOURCE_SET
+    return set_bar, ''
+
+
+# Water-to-water source INLET temperature (Table 4, liquid heat source). The set
+# is the condition set's ``t_in_source_set`` (10 °C, every heating letter), read
+# through ``unit_config.get_source_inlet_setpoint``: water_water only. Source
+# outlet and the 3 K inlet-minus-outlet difference are not this check.
+TIN_SOURCE_COLUMN = 'T_in_source'
+TIN_SOURCE_NOT_WATER_WATER = ('not a water-to-water heating row — '
+                              'there is no source inlet temperature set')
+TIN_SOURCE_COOLING = ('cooling row — the source inlet set (10 °C) is the heating '
+                      'source inlet and is not scored here')
+TIN_SOURCE_NO_SET = 'the condition set gives no source inlet temperature (t_in_source_set)'
+
+
+def _entry_source_inlet_set(entry):
+    """``(set_c or None, reason)`` for the source inlet temperature check.
+
+    Water-to-water heating rows only. Variable or fixed source flow does not
+    matter: the inlet set applies on every heating letter. A cooling row, an
+    air-to-water or hybrid row has no set. Profile and condition set only.
+    """
+    entry = entry or {}
+    if _entry_is_cooling(entry):
+        return None, TIN_SOURCE_COOLING
+    profile = _entry_profile_or_none(entry)
+    if str((profile or {}).get('unit_type') or '').strip().lower() != 'water_water':
+        return None, TIN_SOURCE_NOT_WATER_WATER
+    try:
+        set_c = unit_config.get_source_inlet_setpoint(profile, entry.get('condition_set_id'))
+    except Exception:
+        set_c = None
+    set_c = _guideline_num(set_c)
+    if set_c is None:
+        return None, TIN_SOURCE_NO_SET
+    return set_c, ''
+
+
+# Water-to-water source FLOW (Table 4, liquid heat source, volume (mass) flow,
+# footnote d: fixed source flow only). The set is the profile's
+# source_flow_set_value, read through ``unit_config.resolve_source_flow``:
+# water_water only, fixed source_flow_mode only. Volume reads the sheet column
+# ``volume flow_source`` (m³/h), mass reads ``mass flow_source`` (kg/s). Never
+# the sink flow_set_value and never the sink columns. Heating and cooling rows
+# alike: Table 4's H or C cell covers cooling. Widths are the existing flow keys
+# (flow_instantaneous_pct, mean_flow_pct) of interval_deviations.json.
+SFLOW_COLUMNS = {'volume': 'volume flow_source', 'mass': 'mass flow_source'}
+SFLOW_UNITS = {'volume': 'm³/h', 'mass': 'kg/s'}
+SFLOW_NOT_WATER_WATER = 'not a water-to-water unit — there is no source flow set'
+SFLOW_VARIABLE = 'variable source flow — source flow % is not scored'
+SFLOW_NOT_FIXED = 'no fixed source flow — source flow % is not scored'
+SFLOW_NO_TYPE = 'no source flow type (source_flow_type) for this unit'
+SFLOW_NO_SET = 'no source flow set (source_flow_set_value) for this unit'
+
+
+def _entry_source_flow_set(entry):
+    """``(flow_type or None, set or None, reason)`` for the source flow check.
+
+    Water-to-water only, fixed ``source_flow_mode`` only, with a type
+    (``volume`` / ``mass``) and a positive ``source_flow_set_value``. Heating
+    and cooling rows alike. Never reads the sink ``flow_type`` /
+    ``flow_set_value``; profile only, no sheet.
+    """
+    profile = _entry_profile_or_none(entry)
+    if str((profile or {}).get('unit_type') or '').strip().lower() != 'water_water':
+        return None, None, SFLOW_NOT_WATER_WATER
+    sf = unit_config.resolve_source_flow(profile)
+    if sf.get('mode') == 'variable':
+        return None, None, SFLOW_VARIABLE
+    if sf.get('mode') != 'fixed':
+        return None, None, SFLOW_NOT_FIXED
+    ft = sf.get('flow_type')
+    if ft not in SFLOW_COLUMNS:
+        return None, None, SFLOW_NO_TYPE
+    fv = _guideline_num(sf.get('flow_set_value'))
+    if fv is None or fv <= 0:
+        return None, None, SFLOW_NO_SET
+    return ft, fv, ''
+
+
+def _entry_dp_set_for(quantity, entry):
+    """``_entry_dp_set_bar`` for ``'dp'``, ``_entry_dp_source_set_bar`` for ``'dps'``."""
+    return _entry_dp_source_set_bar(entry) if quantity == 'dps' else _entry_dp_set_bar(entry)
+
+
+def _dp_abs_series(frame, column=DP_SINK_COLUMN):
+    """``|sample|`` of one pressure-difference column in bar, or None when absent.
+
+    The sign is dropped per sample so a negative sensor reading sits on the
+    same side of a positive set. This is a pressure difference, not an
+    absolute pressure. No unit conversion.
+    """
+    if frame is None or column not in getattr(frame, 'columns', []):
+        return None
+    return pd.to_numeric(frame[column], errors='coerce').abs()
+
+
+def _dp_outside_pct(series, set_bar, half_pct, total):
+    """Share of samples whose |pressure difference| lies outside set ± half_pct %.
+
+    Samples and set are both bar. NaN is neither in nor out. ``total`` is the
+    window length, matching the flow share. None when nothing valid was measured.
+    """
+    if set_bar is None or half_pct is None or not total or series is None:
+        return None
+    s = pd.to_numeric(series, errors='coerce')
+    if not _has_valid_points(s):
+        return None
+    lo = float(set_bar) * (1.0 - float(half_pct) / 100.0)
+    hi = float(set_bar) * (1.0 + float(half_pct) / 100.0)
+    count = int(len(s[(s < lo) | (s > hi)]))
+    return count / float(total) * 100.0
+
+
 # Air-source capabilities: what every BAM/HPT unit was assumed to have before
 # unit_types.json existed. Used when a profile or the config file is missing so
 # an unconfigured database keeps its current DB/WB checks.
@@ -8695,7 +8880,10 @@ def ensure_cycle_periods_table() -> None:
         # Per-period mean operating-point statistics (cached from Excel trace).
         for _new_col in (
             'avg_t_db', 'avg_t_wb', 'avg_ts_buh', 'avg_q_corr_wbuh', 'avg_p_corr_wbuh',
-            'avg_cop_corr_wbuh', 'avg_volume_flow', 'avg_mass_flow', 'period_stats_schema',
+            'avg_cop_corr_wbuh', 'avg_volume_flow', 'avg_mass_flow', 'avg_dp_abs',
+            'avg_dp_source_abs', 'avg_t_in_source',
+            'avg_volume_flow_source', 'avg_mass_flow_source',
+            'period_stats_schema',
             'avg_t_mean_log', 't_mean_from_avgs',
         ):
             if _new_col not in cols:
@@ -8822,6 +9010,73 @@ def _guideline_lengths() -> dict:
         'eq_s': cfg['eq_min'] * 60.0,
         'eval_s': cfg['eval_min'] * 60.0,
     }
+
+
+# Equilibrium / evaluation minutes for the families that do not use the pair in
+# cycle_periods.json. That JSON pair (60 / 70) is the air-to-water heating pair
+# and the fallback for hybrid, an unknown unit type and a row with no profile.
+GUIDELINE_FAMILY_EQ_EVAL_MIN = {
+    'water_water': (30.0, 35.0),
+    'air_water_cooling': (60.0, 35.0),
+}
+# Families whose evaluation window gets no ΔCOP (no stored cell, no walk).
+# Every other row — air-to-water heating, hybrid, and the 60 / 70 fallback rows
+# (no profile, unknown unit type) that the app already treats as air-source —
+# keeps it.
+GUIDELINE_NO_DELTA_COP_FAMILIES = ('water_water', 'air_water_cooling')
+GUIDELINE_DELTA_COP_NOT_SCORED = ('ΔCOP is computed only for air-to-water heating '
+                                  'and hybrid rows')
+# What the walking ΔCOP figure says on those rows. The evaluation-window proposal
+# walks the same steps, so its empty cells say the same thing.
+GUIDELINE_DELTA_COP_NO_WALK = ('the walking ΔCOP figure is only for air-to-water heating '
+                               'and hybrid rows')
+
+
+def _guideline_row_family(entry) -> str:
+    """'water_water', 'air_water_cooling', 'air_water_heating', 'hybrid', 'other' or 'no_profile'.
+
+    From the row's stored ``profile_id`` (same resolver as
+    ``_entry_unit_capabilities``) and its ``condition_set_id``. The
+    test-condition letter is not read.
+    """
+    entry = entry or {}
+    profile, _ = unit_config.resolve_profile(
+        file_name=entry.get('file_name'),
+        hp_id=entry.get('hp_id'),
+        profile_id=entry.get('profile_id'),
+    )
+    if not profile:
+        return 'no_profile'
+    unit_type = str(profile.get('unit_type') or '').strip().lower()
+    if unit_type == 'water_water':
+        return 'water_water'
+    if unit_type == unit_config.HYBRID_UNIT_TYPE:
+        return 'hybrid'
+    if unit_type == 'air_water':
+        if unit_config.is_cooling_condition_set(entry.get('condition_set_id')):
+            return 'air_water_cooling'
+        return 'air_water_heating'
+    return 'other'
+
+
+def _guideline_lengths_for_row(entry) -> dict:
+    """``_guideline_lengths`` with this row's equilibrium / evaluation pair.
+
+    Water-to-water 30 / 35 min, air-to-water cooling 60 / 35 min; air-to-water
+    heating, hybrid, any other unit type and a row with no profile keep the
+    cycle_periods.json pair. The buffer is always the JSON value. Adds
+    ``family`` and ``delta_cop`` (True where the evaluation ΔCOP applies).
+    """
+    lengths = dict(_guideline_lengths())
+    family = _guideline_row_family(entry)
+    pair = GUIDELINE_FAMILY_EQ_EVAL_MIN.get(family)
+    if pair is not None:
+        lengths['eq_min'], lengths['eval_min'] = pair
+        lengths['eq_s'] = pair[0] * 60.0
+        lengths['eval_s'] = pair[1] * 60.0
+    lengths['family'] = family
+    lengths['delta_cop'] = family not in GUIDELINE_NO_DELTA_COP_FAMILIES
+    return lengths
 
 
 def _median_time_step_seconds(t_arr: np.ndarray) -> float:
@@ -11874,7 +12129,8 @@ def store_default_guideline_clocks_on_insert(cursor, df_window, rowid, file_name
     (``store_pelec_transition_on_insert``); this turns that one decision into the
     D/S + H (+ equilibrium / evaluation) rows of ``cycle_periods``, so a freshly
     extracted cycle is readable without the analyst opening **Edit clocks**
-    first. Same lengths (``_guideline_lengths``) and the same grammar
+    first. Same lengths (``_guideline_lengths_for_row``: the row's family pair)
+    and the same grammar
     (``_build_guideline_clocks``) Edit clocks uses — this is not a second clock
     rule, and no second ``results`` row is created.
 
@@ -11890,8 +12146,9 @@ def store_default_guideline_clocks_on_insert(cursor, df_window, rowid, file_name
       no readable Pelec on an on–off hint) — the decision is ``None`` there;
     * guideline clocks already exist for this parent, or the analyst owns the
       transition time (``'manual'``) — a recalculate is a **skip**, never a
-      rewrite. **Clear clocks** then Apply, or **Edit clocks** then **Save**, is
-      how the analyst redoes them;
+      rewrite. **Clear clocks** then Apply is how the analyst redoes them;
+      **Edit clocks** then **Save** may move D/S and H but keeps a saved, locked
+      equilibrium and evaluation where they are;
     * nothing usable came out of ``_build_guideline_clocks`` (no interior event,
       or the buffer swallows the window).
 
@@ -11920,7 +12177,8 @@ def store_default_guideline_clocks_on_insert(cursor, df_window, rowid, file_name
         return 0
     if saved:
         print(f"[guideline_clocks] rowid={rowid}: {len(saved)} guideline period(s) already "
-              f"stored — left as they are (Clear clocks, or Edit clocks + Save, to redo)")
+              f"stored — left as they are (Clear clocks, then Apply, to redo; Edit clocks + "
+              f"Save keeps a saved equilibrium and evaluation)")
         return 0
 
     stf = _guideline_num(row.get('start_time'))
@@ -11928,7 +12186,8 @@ def store_default_guideline_clocks_on_insert(cursor, df_window, rowid, file_name
     if stf is None or etf is None or not (etf > stf):
         return 0
 
-    lengths = _guideline_lengths()
+    # The row's family pair: water-to-water 30 / 35, cooling 60 / 35, else the JSON pair.
+    lengths = _guideline_lengths_for_row(row)
     buffer_s = _guideline_buffer_s()
     begins_in = decision.get('begins_in')
     trans = decision.get('trans')
@@ -11991,6 +12250,35 @@ def _guideline_second_ds_start(override, next_drop, ds_end, cycle_end):
     return cand
 
 
+def _guideline_saved_span(span):
+    """``(start, end)`` floats from a saved period dict or pair, or None if unusable."""
+    if span is None:
+        return None
+    if isinstance(span, dict):
+        start, end = span.get('start_time'), span.get('end_time')
+    else:
+        try:
+            start, end = span[0], span[1]
+        except (TypeError, IndexError, KeyError):
+            return None
+    start, end = _guideline_num(start), _guideline_num(end)
+    if start is None or end is None or not (end > start):
+        return None
+    return (float(start), float(end))
+
+
+def _saved_eq_eval_seed(saved_periods):
+    """``(eq_span, eval_span)`` read back from saved clocks — the earliest of each, or None."""
+    eq = ev = None
+    for p in saved_periods or []:
+        ptype = str((p or {}).get('period_type'))
+        if ptype == 'equilibrium' and eq is None:
+            eq = _guideline_saved_span(p)
+        elif ptype == 'evaluation' and ev is None:
+            ev = _guideline_saved_span(p)
+    return eq, ev
+
+
 def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
                             lengths, override=None, next_drop=None):
     """Guideline intervals for one parent cycle: D or S, H, equilibrium, evaluation.
@@ -12007,7 +12295,10 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
     on on-off cycles, and the analyst may move the D/S end directly. Equilibrium
     and evaluation are clocks *inside* H, on defrost and continuous cycles only:
     the first ``eq_min`` of H, then the next ``eval_min`` — never the last N
-    minutes of the cycle.
+    minutes of the cycle. ``lengths`` is the row's pair
+    (``_guideline_lengths_for_row``). ``override['eq_saved']`` /
+    ``override['eval_saved']`` are the saved spans: while locked they are kept
+    as stored instead of being rebuilt from ``lengths``.
 
     Returns ``{'periods': [...], 'h_start', 'h_end', 'notes': [...]}``.
     """
@@ -12079,8 +12370,20 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
             notes.append('Equilibrium / evaluation do not apply to on–off cycles.')
     elif h_start is not None:
         h_len = h_end - h_start
+        # A saved equilibrium / evaluation stays at its stored times while it is
+        # locked: Save never moves them to a new length. Clear clocks, then
+        # Apply, is how a stored row takes this row's lengths.
+        eq_saved = _guideline_saved_span(override.get('eq_saved'))
+        eval_saved = _guideline_saved_span(override.get('eval_saved'))
         if (not eq_locked) and override.get('eq_start') is not None and override.get('eq_end') is not None:
             eq_win = (_clamp(override['eq_start']), _clamp(override['eq_end']))
+        elif eq_saved is not None:
+            eq_win = (_clamp(eq_saved[0]), _clamp(eq_saved[1]))
+            if abs((eq_saved[1] - eq_saved[0]) - eq_s) > 1.0:
+                notes.append(
+                    f'Saved equilibrium ({(eq_saved[1] - eq_saved[0]) / 60.0:.0f} min) kept at its '
+                    f'stored times; this row\'s length is {eq_s / 60.0:.0f} min. '
+                    f'Clear clocks, then Apply, to take it.')
         elif eq_s <= 0:
             notes.append('eq_min is 0 — no equilibrium window.')
         elif h_len + 1e-6 >= eq_s:
@@ -12093,6 +12396,13 @@ def _build_guideline_clocks(cycle_start, cycle_end, kind, begins_in, trans,
 
         if (not eval_locked) and override.get('eval_start') is not None and override.get('eval_end') is not None:
             eval_win = (_clamp(override['eval_start']), _clamp(override['eval_end']))
+        elif eval_saved is not None:
+            eval_win = (_clamp(eval_saved[0]), _clamp(eval_saved[1]))
+            if abs((eval_saved[1] - eval_saved[0]) - eval_s) > 1.0:
+                notes.append(
+                    f'Saved evaluation ({(eval_saved[1] - eval_saved[0]) / 60.0:.0f} min) kept at its '
+                    f'stored times; this row\'s length is {eval_s / 60.0:.0f} min. '
+                    f'Clear clocks, then Apply, to take it.')
         elif eq_win is None:
             pass  # reason already reported above
         elif eval_s <= 0:
@@ -12815,7 +13125,14 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
     the list of rowids whose **reset** button was pressed: those ignore the seed
     for this one call and detect the drop again.
 
-    Returns ``{'entries': [...], 'lengths': {...}, 'buffer_s': int}``. Only this
+    Each row is built with its own family pair (``_guideline_lengths_for_row``).
+    A saved equilibrium or evaluation seeds the builder the same way: while
+    locked it stays at its stored times, so Edit clocks + Save and Save all never
+    move it to a new length. Reset does not bypass that seed; Clear clocks,
+    then Apply, does. A row with nothing saved gets the family's pair.
+
+    Returns ``{'entries': [...], 'lengths': {...}, 'buffer_s': int}``; the
+    top-level ``lengths`` is the JSON pair (buffer), each entry carries its own. Only this
     file's entries are read — no full-database walk.
     """
     overrides = overrides if isinstance(overrides, dict) else {}
@@ -12833,9 +13150,10 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
 
     conn = get_db_connection()
     try:
+        # rowid, * : the row's profile_id and condition_set_id pick its eq / eval pair,
+        # and an older database may not carry those columns yet.
         entries = [dict(r) for r in conn.execute(
-            "SELECT rowid, data_set, start_time, end_time, cycle_type, cycle_start_marker, "
-            "dev_test_condition, pelec_transition_time, pelec_transition_source "
+            "SELECT rowid, * "
             "FROM results WHERE file_name=? ORDER BY data_set ASC, start_time ASC",
             (file_name,)
         ).fetchall()]
@@ -12859,6 +13177,7 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
             continue
         ov = overrides.get(str(rid)) or overrides.get(rid) or {}
         saved = saved_map.get(rid, [])
+        row_lengths = _guideline_lengths_for_row(e)
 
         ds_key = e.get('data_set')
         if ds_key not in sheets:
@@ -12957,8 +13276,13 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
                         next_drop = _detect_next_drop_after(pelec, p_time, min(ds_end_guess, etf))
                     next_drop_source = 'detected now' if next_drop is not None else 'no later drop found'
 
+        # --- saved equilibrium / evaluation: seeded from the saved clocks the
+        # same way as the second D/S span, so a locked one keeps its stored
+        # times on Save instead of being rebuilt from this row's lengths. ---
+        seed_eq, seed_eval = _saved_eq_eval_seed(saved)
+
         clocks = _build_guideline_clocks(
-            stf, etf, kind, begins_in, trans, lengths,
+            stf, etf, kind, begins_in, trans, row_lengths,
             override={
                 'ds_end': _num('ds_end'),
                 'ds2_start': _num('ds2_start') if _num('ds2_start') is not None else seed_ds2,
@@ -12969,6 +13293,8 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
                 'eq_end': _num('eq_end'),
                 'eval_start': _num('eval_start'),
                 'eval_end': _num('eval_end'),
+                'eq_saved': seed_eq,
+                'eval_saved': seed_eval,
             },
             next_drop=next_drop,
         )
@@ -12996,6 +13322,9 @@ def _guideline_proposals_for_file(file_name, want_rowids=None, overrides=None, d
             'notes': notes,
             'saved_periods': saved,
             'has_saved': bool(saved),
+            # This row's pair, for the clock panel's lengths line.
+            'lengths': {k: row_lengths[k] for k in
+                        ('buffer_min', 'eq_min', 'eval_min', 'family')},
         })
 
     return {'entries': out, 'lengths': lengths, 'buffer_s': buffer_s}
@@ -13486,8 +13815,52 @@ GUIDELINE_WINDOW_CSV_COLUMNS = [
     ('eval_start', 'eval_start_s'), ('eval_end', 'eval_end_s'),
     ('parent_tsup', 'parent_Tsup_C'), ('parent_q', 'parent_Q_kW'),
     ('parent_p', 'parent_P_kW'), ('parent_cop', 'parent_COP'),
-    ('eval_tsup', 'eval_Tsup_C'), ('eval_q', 'eval_Q_kW'),
+    # Evaluation window means: supply, heating capacity, cooling capacity, power,
+    # COP, then the operating means below. eval_Qc_kW keeps its name.
+    ('eval_tsup', 'eval_Tsup_C'), ('eval_q', 'eval_Q_kW'), ('eval_qc_kw', 'eval_Qc_kW'),
     ('eval_p', 'eval_P_kW'), ('eval_cop', 'eval_COP'),
+    # Operating-point means on the stored evaluation and equilibrium spans, and
+    # the evaluation's supply / mean water / capacity against the parent bands.
+    *[(f'{slot}_{m}', f'{slot}_{label}')
+      for slot in ('eval', 'eq')
+      for m, label in (('avg_t_db', 'mean_DB_C'), ('avg_t_wb', 'mean_WB_C'),
+                       ('dtreturn_avg', 'mean_dTreturn_K'), ('avg_t_mean_log', 'mean_Tmean_C'),
+                       ('avg_volume_flow', 'mean_volume_flow_m3h'),
+                       ('avg_mass_flow', 'mean_mass_flow_kgs'),
+                       ('avg_volume_flow_source', 'mean_source_volume_flow_m3h'),
+                       ('avg_mass_flow_source', 'mean_source_mass_flow_kgs'),
+                       ('avg_dp_abs', 'mean_abs_dp_bar'),
+                       ('avg_dp_source_abs', 'mean_abs_dp_source_bar'),
+                       ('avg_t_in_source', 'mean_T_in_source_C'))],
+    ('eval_mean_tsup_k', 'eval_mean_Tsup_dev_K'),
+    ('eval_mean_tmean_k', 'eval_mean_Tmean_dev_K'),
+    ('eval_mean_q_pct', 'eval_mean_Q_dev_pct_of_Qset'),
+    ('eval_qc_dev_pct', 'eval_Qc_dev_pct_of_load'),
+    # Where the Eval block above was read on a sliding row (air-to-water heating
+    # and hybrid): the first step whose ΔCOP passes. Empty with its reason when
+    # there is none. Not a saved clock.
+    ('eval_span_start', 'Eval_start_s'), ('eval_span_end', 'Eval_end_s'),
+    ('eval_span_reason', 'Eval_reason'),
+    # Eval0 = [equilibrium end, equilibrium end + eval length]: the same cells
+    # as the Eval block. n/a on rows that do not slide.
+    ('eval0_start', 'Eval0_start_s'), ('eval0_end', 'Eval0_end_s'),
+    ('eval0_tsup', 'Eval0_Tsup_C'), ('eval0_q', 'Eval0_Q_kW'), ('eval0_qc_kw', 'Eval0_Qc_kW'),
+    ('eval0_p', 'Eval0_P_kW'), ('eval0_cop', 'Eval0_COP'),
+    ('eval0_avg_t_db', 'Eval0_mean_DB_C'), ('eval0_avg_t_wb', 'Eval0_mean_WB_C'),
+    ('eval0_dtreturn_avg', 'Eval0_mean_dTreturn_K'),
+    ('eval0_avg_t_mean_log', 'Eval0_mean_Tmean_C'),
+    ('eval0_avg_volume_flow', 'Eval0_mean_volume_flow_m3h'),
+    ('eval0_avg_mass_flow', 'Eval0_mean_mass_flow_kgs'),
+    ('eval0_avg_volume_flow_source', 'Eval0_mean_source_volume_flow_m3h'),
+    ('eval0_avg_mass_flow_source', 'Eval0_mean_source_mass_flow_kgs'),
+    ('eval0_avg_dp_abs', 'Eval0_mean_abs_dp_bar'),
+    ('eval0_avg_dp_source_abs', 'Eval0_mean_abs_dp_source_bar'),
+    ('eval0_avg_t_in_source', 'Eval0_mean_T_in_source_C'),
+    ('eval0_mean_tsup_k', 'Eval0_mean_Tsup_dev_K'),
+    ('eval0_mean_tmean_k', 'Eval0_mean_Tmean_dev_K'),
+    ('eval0_mean_q_pct', 'Eval0_mean_Q_dev_pct_of_Qset'),
+    ('eval0_qc_dev_pct', 'Eval0_Qc_dev_pct_of_load'),
+    ('eval0_delta_cop', 'Eval0_dCOP_pct'),
     # The pieces a spreadsheet combines. D1bufferBeforeH / D2defrostBody are the
     # Pelec split of this page, not Period Statistics D1 / D2 (the stored spans).
     *[(f'piece_{slot}_{qty}', f'{label}_{unit}')
@@ -13498,21 +13871,50 @@ GUIDELINE_WINDOW_CSV_COLUMNS = [
     ('h_db_pct', 'H_DB_pct'), ('eq_db_pct', 'eq_DB_pct'), ('eval_db_pct', 'eval_DB_pct'),
     ('h_wb_pct', 'H_WB_pct'), ('eq_wb_pct', 'eq_WB_pct'), ('eval_wb_pct', 'eval_WB_pct'),
     ('h_flow_pct', 'H_flow_pct'), ('eq_flow_pct', 'eq_flow_pct'), ('eval_flow_pct', 'eval_flow_pct'),
+    ('h_sflow_pct', 'H_source_flow_pct'), ('eq_sflow_pct', 'eq_source_flow_pct'),
+    ('eval_sflow_pct', 'eval_source_flow_pct'),
+    ('h_dp_pct', 'H_dp_pct'), ('eq_dp_pct', 'eq_dp_pct'), ('eval_dp_pct', 'eval_dp_pct'),
+    ('h_dps_pct', 'H_dp_source_pct'), ('eq_dps_pct', 'eq_dp_source_pct'),
+    ('eval_dps_pct', 'eval_dp_source_pct'),
+    ('h_tins_pct', 'H_T_in_source_pct'), ('eq_tins_pct', 'eq_T_in_source_pct'),
+    ('eval_tins_pct', 'eval_T_in_source_pct'),
     ('h_dtreturn_pct', 'H_dTreturn_pct'), ('eq_dtreturn_pct', 'eq_dTreturn_pct'),
     ('eval_dtreturn_pct', 'eval_dTreturn_pct'),
     ('d_db_pct', 'D_DB_pct'), ('d_dtreturn_pct', 'D_dTreturn_pct'),
     ('s_db_pct', 'S_DB_pct'), ('s_wb_pct', 'S_WB_pct'),
-    ('s_flow_pct', 'S_flow_pct'), ('s_dtreturn_pct', 'S_dTreturn_pct'),
+    ('s_flow_pct', 'S_flow_pct'), ('s_sflow_pct', 'S_source_flow_pct'),
+    ('s_dtreturn_pct', 'S_dTreturn_pct'),
+    ('s_tins_pct', 'S_T_in_source_pct'),
     ('s_dbwb_pct', 'S_DBminusWB_pct'),
     # Mean deviations: one number per interval, K or % of set — not a
     # share of samples, so every header carries its unit.
     ('h_mean_db_k', 'H_mean_DB_K'), ('h_mean_wb_k', 'H_mean_WB_K'),
     ('h_mean_dtreturn_k', 'H_mean_dTreturn_K'),
     ('h_mean_flow_pct', 'H_mean_flow_pct_of_set'),
+    ('h_mean_sflow_pct', 'H_mean_source_flow_pct_of_set'),
+    ('h_mean_dp_pct', 'H_mean_dp_pct_of_set'),
+    ('h_mean_dps_pct', 'H_mean_dp_source_pct_of_set'),
+    ('h_mean_tins_k', 'H_mean_T_in_source_K'),
     ('h_mean_dbwb_k', 'H_mean_DBminusWB_K'),
+    ('eq_mean_db_k', 'eq_mean_DB_dev_K'), ('eq_mean_wb_k', 'eq_mean_WB_dev_K'),
+    ('eq_mean_dtreturn_k', 'eq_mean_dTreturn_dev_K'),
+    ('eq_mean_flow_pct', 'eq_mean_flow_dev_pct_of_set'),
+    ('eq_mean_sflow_pct', 'eq_mean_source_flow_dev_pct_of_set'),
+    ('eq_mean_dp_pct', 'eq_mean_dp_dev_pct_of_set'),
+    ('eq_mean_dps_pct', 'eq_mean_dp_source_dev_pct_of_set'),
+    ('eq_mean_tins_k', 'eq_mean_T_in_source_dev_K'),
+    ('eval_mean_db_k', 'eval_mean_DB_dev_K'), ('eval_mean_wb_k', 'eval_mean_WB_dev_K'),
+    ('eval_mean_dtreturn_k', 'eval_mean_dTreturn_dev_K'),
+    ('eval_mean_flow_pct', 'eval_mean_flow_dev_pct_of_set'),
+    ('eval_mean_sflow_pct', 'eval_mean_source_flow_dev_pct_of_set'),
+    ('eval_mean_dp_pct', 'eval_mean_dp_dev_pct_of_set'),
+    ('eval_mean_dps_pct', 'eval_mean_dp_source_dev_pct_of_set'),
+    ('eval_mean_tins_k', 'eval_mean_T_in_source_dev_K'),
     ('d_mean_db_k', 'D_mean_DB_K'), ('d_mean_wb_k', 'D_mean_WB_K'),
     ('s_mean_db_k', 'S_mean_DB_K'), ('s_mean_wb_k', 'S_mean_WB_K'),
     ('s_mean_flow_pct', 'S_mean_flow_pct_of_set'),
+    ('s_mean_sflow_pct', 'S_mean_source_flow_pct_of_set'),
+    ('s_mean_tins_k', 'S_mean_T_in_source_K'),
     ('s_mean_dbwb_k', 'S_mean_DBminusWB_K'),
     ('eval_delta_cop', 'eval_dCOP_pct'),
     # The two slice COPs behind that %, and the seconds each slice covers, so
@@ -13694,8 +14096,9 @@ def _series_for_entry_deviations(entry, fallback_df):
     return loaded
 
 
-def _window_h_band_pcts(df_full, file_name, data_set, start, end, entry, spec=None):
-    """Interval H individual DB / WB / flow % on one saved window.
+def _window_h_band_pcts(df_full, file_name, data_set, start, end, entry, spec=None,
+                         df_raw=None):
+    """Interval H individual DB / WB / flow / pressure % on one saved window.
 
     Same counting rule as D and S, so all three interval rows of Guideline
     Windows are scored by one helper against one file: the widths are Interval
@@ -13711,8 +14114,8 @@ def _window_h_band_pcts(df_full, file_name, data_set, start, end, entry, spec=No
     if spec is None:
         spec = (load_interval_deviations_config().get('intervals') or {}).get('H') or {}
     return _window_ds_band_pcts(
-        df_full, None, [(start, end)], spec, entry, file_name, data_set,
-        ('db', 'wb', 'flow'))
+        df_full, df_raw, [(start, end)], spec, entry, file_name, data_set,
+        ('db', 'wb', 'flow', 'sflow', 'dp', 'dps', 'tins'))
 
 
 def _interval_spec_half(spec, name):
@@ -14048,11 +14451,16 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
     if cooling:
         # WB stays n/a. Flow scores against the cooling flow; the inlet and the
         # dry-bulb (cooling tdb_set) score with this interval's own width, except
-        # on D, which is heating only (no ±2 K inlet, no ±5 K dry-bulb).
-        keep = ('flow',) if interval == 'D' else ('flow', 'dtreturn', 'db')
+        # on D, which is heating only (no ±2 K inlet, no ±5 K dry-bulb). The sink
+        # pressure difference scores against dp_cooling_set_bar (fixed cooling
+        # flow only; otherwise n/a with the reason from _entry_dp_set_bar).
+        # The water-to-water source flow ('sflow') is Table 4's H or C cell and
+        # is scored on a cooling row exactly as on a heating row.
+        keep = ('flow', 'sflow') if interval == 'D' else ('flow', 'sflow', 'dtreturn', 'db', 'dp')
         no_d = {'dtreturn': COOLING_INLET_NO_D, 'db': COOLING_DB_NO_D}
         out = {k: (None, no_d.get(k) if interval == 'D' and k in no_d
-                   else COOLING_WB_NOT_SCORED if k == 'wb' else COOLING_NOT_SCORED)
+                   else COOLING_WB_NOT_SCORED if k == 'wb'
+                   else TIN_SOURCE_COOLING if k == 'tins' else COOLING_NOT_SCORED)
                for k in quantities if k not in keep}
         quantities = [k for k in quantities if k in keep]
         if not quantities:
@@ -14155,6 +14563,81 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
                         count = int(len(series[(series < lo) | (series > hi)]))
                         out['flow'] = (_guideline_num(count / len(window_dev) * 100.0), '')
 
+    if 'sflow' in quantities:
+        # Water-to-water source flow, each sample against source_flow_set_value
+        # ± flow_instantaneous_pct (% of set). Fixed source flow only; the raw
+        # sheet column volume flow_source (m³/h) or mass flow_source (kg/s).
+        half = _interval_spec_half(spec, 'flow_instantaneous_pct')
+        sft, sfv, why = _entry_source_flow_set(entry)
+        col = SFLOW_COLUMNS.get(sft)
+        frame = (window_raw if (col and window_raw is not None
+                                and col in getattr(window_raw, 'columns', []))
+                 else window_dev)
+        if half is None:
+            out['sflow'] = (None, 'no flow band is configured for this interval')
+        elif why:
+            out['sflow'] = (None, why)
+        elif frame is None:
+            out['sflow'] = (None, 'the sheet could not be read')
+        elif getattr(frame, 'empty', True):
+            out['sflow'] = (None, 'the sheet holds no samples in this window')
+        elif col not in frame.columns:
+            out['sflow'] = (None, f'the sheet has no {col}')
+        else:
+            pct = _pct_outside_half(frame[col], sfv, sfv * half / 100.0, len(frame))
+            out['sflow'] = ((_guideline_num(pct), '') if pct is not None
+                            else (None, 'no valid source flow samples in this window'))
+
+    for dq in ('dp', 'dps'):
+        if dq not in quantities:
+            continue
+        # Pressure difference, sink ('dp') or water-to-water source ('dps'). The
+        # stored column is bar and may be signed; the set is a positive bar
+        # value, so each sample is compared as an absolute value, unscaled.
+        # Fixed flow only. D and S do not ask for either.
+        col = DP_COLUMNS[dq]
+        half = _interval_spec_half(spec, 'dp_instantaneous_pct')
+        set_bar, why = _entry_dp_set_for(dq, entry)
+        frame = window_raw if (window_raw is not None and col in getattr(window_raw, 'columns', [])) else window_dev
+        if half is None:
+            out[dq] = (None, 'no pressure band is configured for this interval')
+        elif why:
+            out[dq] = (None, why)
+        elif frame is None:
+            out[dq] = (None, 'the sheet could not be read')
+        elif getattr(frame, 'empty', True):
+            out[dq] = (None, 'the sheet holds no samples in this window')
+        elif col not in frame.columns:
+            out[dq] = (None, f'the sheet has no {col}')
+        else:
+            series = _dp_abs_series(frame, col)
+            pct = _dp_outside_pct(series, set_bar, half, len(frame))
+            out[dq] = ((_guideline_num(pct), '') if pct is not None
+                       else (None, 'no valid pressure samples in this window'))
+
+    if 'tins' in quantities:
+        # Source inlet temperature, °C, each sample against the 10 °C set ±
+        # ``tin_source_k``. Water-to-water heating only; the raw sheet column.
+        half = _interval_spec_half(spec, 'tin_source_k')
+        tin_set, why = _entry_source_inlet_set(entry)
+        frame = (window_raw if (window_raw is not None
+                                and TIN_SOURCE_COLUMN in getattr(window_raw, 'columns', []))
+                 else window_dev)
+        if half is None:
+            out['tins'] = (None, 'no source inlet band is configured for this interval')
+        elif why:
+            out['tins'] = (None, why)
+        elif frame is None:
+            out['tins'] = (None, 'the sheet could not be read')
+        elif getattr(frame, 'empty', True):
+            out['tins'] = (None, 'the sheet holds no samples in this window')
+        elif TIN_SOURCE_COLUMN not in frame.columns:
+            out['tins'] = (None, f'the sheet has no {TIN_SOURCE_COLUMN}')
+        else:
+            pct = _pct_outside_half(frame[TIN_SOURCE_COLUMN], tin_set, half, len(frame))
+            out['tins'] = ((_guideline_num(pct), '') if pct is not None
+                           else (None, 'no valid source inlet samples in this window'))
+
     if 'dtreturn' in quantities:
         half = _interval_spec_half(spec, 'dtreturn_k')
         band = (-half, half) if half is not None else None
@@ -14190,23 +14673,48 @@ MEAN_DEV_SPEC_KEYS = {
     'tsup': 'mean_tsup_k',
     'dtreturn': 'mean_dtreturn_k',
     'flow': 'mean_flow_pct',
+    # Table 4 has no mean cell for the pressure difference. The mean uses the
+    # individual ±10 %, sink ('dp') and water-to-water source ('dps') alike.
+    'dp': 'dp_instantaneous_pct',
+    'dps': 'dp_instantaneous_pct',
+    # Table 4 source inlet temperature mean: H ±0.2 K, S ±0.5 K.
+    'tins': 'mean_tin_source_k',
+    # Water-to-water source flow: the existing flow widths, H ±1 % (eq / Eval
+    # reuse it), S ±2.5 %. D has no flow key and stays n/a.
+    'sflow': 'mean_flow_pct',
 }
 # What each interval is allowed to score. A draft "—" cell is simply absent, so
 # a series that exists on the sheet cannot invent a number for it.
 MEAN_DEV_QUANTITIES = {
-    'H': ('db', 'wb', 'dtreturn', 'flow'),
+    'H': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins'),
     'D': ('db', 'wb'),
-    'S': ('db', 'wb', 'flow'),
+    'S': ('db', 'wb', 'flow', 'sflow', 'tins'),
+    # The stored equilibrium and evaluation spans: H's quantities, read with
+    # H's mean half-widths and H's applicability rules (Guideline Windows only).
+    'EQ': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins'),
+    'EVAL': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins'),
 }
 # Row field per interval and quantity. The suffix names the unit, so a mean in K
 # can never be read as one of the individual shares in %.
 MEAN_DEV_ROW_KEYS = {
     'H': {'db': 'h_mean_db_k', 'wb': 'h_mean_wb_k',
-          'dtreturn': 'h_mean_dtreturn_k', 'flow': 'h_mean_flow_pct'},
+          'dtreturn': 'h_mean_dtreturn_k', 'flow': 'h_mean_flow_pct',
+          'sflow': 'h_mean_sflow_pct',
+          'dp': 'h_mean_dp_pct', 'dps': 'h_mean_dps_pct', 'tins': 'h_mean_tins_k'},
     'D': {'db': 'd_mean_db_k', 'wb': 'd_mean_wb_k'},
-    'S': {'db': 's_mean_db_k', 'wb': 's_mean_wb_k', 'flow': 's_mean_flow_pct'},
+    'S': {'db': 's_mean_db_k', 'wb': 's_mean_wb_k', 'flow': 's_mean_flow_pct',
+          'sflow': 's_mean_sflow_pct', 'tins': 's_mean_tins_k'},
+    'EQ': {'db': 'eq_mean_db_k', 'wb': 'eq_mean_wb_k',
+           'dtreturn': 'eq_mean_dtreturn_k', 'flow': 'eq_mean_flow_pct',
+           'sflow': 'eq_mean_sflow_pct',
+           'dp': 'eq_mean_dp_pct', 'dps': 'eq_mean_dps_pct', 'tins': 'eq_mean_tins_k'},
+    'EVAL': {'db': 'eval_mean_db_k', 'wb': 'eval_mean_wb_k',
+             'dtreturn': 'eval_mean_dtreturn_k', 'flow': 'eval_mean_flow_pct',
+             'sflow': 'eval_mean_sflow_pct',
+             'dp': 'eval_mean_dp_pct', 'dps': 'eval_mean_dps_pct', 'tins': 'eval_mean_tins_k'},
 }
-MEAN_DEV_REASON_KEYS = {'H': 'h_mean_reasons', 'D': 'd_mean_reasons', 'S': 's_mean_reasons'}
+MEAN_DEV_REASON_KEYS = {'H': 'h_mean_reasons', 'D': 'd_mean_reasons', 'S': 's_mean_reasons',
+                        'EQ': 'eq_mean_reasons', 'EVAL': 'eval_mean_reasons'}
 MEAN_DEV_NO_WINDOW = 'no window of this kind is saved'
 
 
@@ -14277,9 +14785,11 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
         # scores against the cooling flow, the mean inlet against this interval's
         # mean width (H ±0.3 K; D has none) and the mean dry-bulb against the
         # cooling tdb_set (H ±0.3 K, S ±0.6 K) — never on D, which is heating only.
-        keep = ('flow', 'dtreturn') if interval == 'D' else ('flow', 'dtreturn', 'db')
+        keep = (('flow', 'sflow', 'dtreturn', 'dp', 'dps') if interval == 'D'
+                else ('flow', 'sflow', 'dtreturn', 'db', 'dp', 'dps'))
         out = {k: (None, COOLING_DB_NO_D if (interval == 'D' and k == 'db')
-                   else COOLING_WB_NOT_SCORED if k == 'wb' else COOLING_NOT_SCORED)
+                   else COOLING_WB_NOT_SCORED if k == 'wb'
+                   else TIN_SOURCE_COOLING if k == 'tins' else COOLING_NOT_SCORED)
                for k in quantities if k not in keep}
         quantities = [k for k in quantities if k in keep]
         if not quantities:
@@ -14405,6 +14915,77 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
                         else:
                             out['flow'] = (_guideline_num(
                                 100.0 * (mean - float(flow_set)) / float(flow_set)), '')
+
+    if 'sflow' in quantities:
+        # (mean(source flow) − source_flow_set_value) / set × 100, % of set.
+        # Water-to-water fixed source flow only, heating and cooling alike.
+        sft, sfv, why = _entry_source_flow_set(entry)
+        col = SFLOW_COLUMNS.get(sft)
+        frame = (window_raw if (col and window_raw is not None
+                                and col in getattr(window_raw, 'columns', []))
+                 else window_dev)
+        if _mean_dev_half(spec, 'sflow') is None:
+            out['sflow'] = (None, 'no mean flow band is configured for this interval')
+        elif why:
+            out['sflow'] = (None, why)
+        else:
+            frame_why = _frame_reason(frame)
+            if frame_why:
+                out['sflow'] = (None, frame_why)
+            elif col not in frame.columns:
+                out['sflow'] = (None, f'the sheet has no {col}')
+            else:
+                mean = _series_mean(frame[col])
+                out['sflow'] = ((_guideline_num(100.0 * (mean - sfv) / sfv), '')
+                                if mean is not None
+                                else (None, 'no valid source flow samples in this window'))
+
+    for dq in ('dp', 'dps'):
+        if dq not in quantities:
+            continue
+        # Mean of |sample| in bar against the set in bar, % of set. No scaling.
+        col = DP_COLUMNS[dq]
+        half = _mean_dev_half(spec, dq)
+        set_bar, why = _entry_dp_set_for(dq, entry)
+        frame = window_raw if (window_raw is not None and col in getattr(window_raw, 'columns', [])) else window_dev
+        if half is None:
+            out[dq] = (None, 'no pressure band is configured for this interval')
+        elif why:
+            out[dq] = (None, why)
+        else:
+            frame_why = _frame_reason(frame)
+            if frame_why:
+                out[dq] = (None, frame_why)
+            elif frame is None or col not in getattr(frame, 'columns', []):
+                out[dq] = (None, f'the sheet has no {col}')
+            else:
+                mean = _series_mean(_dp_abs_series(frame, col))
+                if mean is None:
+                    out[dq] = (None, 'no valid pressure samples in this window')
+                else:
+                    out[dq] = (_guideline_num(
+                        100.0 * (mean - float(set_bar)) / float(set_bar)), '')
+
+    if 'tins' in quantities:
+        # mean(T_in_source) − 10 °C set, in K. Water-to-water heating only.
+        tin_set, why = _entry_source_inlet_set(entry)
+        frame = (window_raw if (window_raw is not None
+                                and TIN_SOURCE_COLUMN in getattr(window_raw, 'columns', []))
+                 else window_dev)
+        if _mean_dev_half(spec, 'tins') is None:
+            out['tins'] = (None, 'no mean source inlet band is configured for this interval')
+        elif why:
+            out['tins'] = (None, why)
+        else:
+            frame_why = _frame_reason(frame)
+            if frame_why:
+                out['tins'] = (None, frame_why)
+            elif TIN_SOURCE_COLUMN not in frame.columns:
+                out['tins'] = (None, f'the sheet has no {TIN_SOURCE_COLUMN}')
+            else:
+                mean = _series_mean(frame[TIN_SOURCE_COLUMN])
+                out['tins'] = ((_guideline_num(mean - float(tin_set)), '') if mean is not None
+                               else (None, 'no valid source inlet samples in this window'))
 
     return out
 
@@ -14656,7 +15237,52 @@ def _guideline_dbwb_on_load(entry, row, payload) -> bool:
 
 # Bump when a score formula or the stored field set changes: every cached row
 # then misses its fingerprint and is recomputed instead of read back stale.
-GUIDELINE_SCORE_CACHE_VERSION = 1
+# 2: equilibrium / evaluation operating means, their mean deviations and the
+# evaluation's supply / mean water / capacity verdicts. A version-1 payload has
+# none of them, so it is a miss (n/a until Compute missing scores), never blanks
+# that look computed.
+# 3: a cooling row's evaluation cooling capacity and its % of the part load.
+# A version-1 or -2 payload has neither, so it is a miss, not an empty verdict.
+# 4: the proposed evaluation window (first passing window after equilibrium) and
+# the five first-window cells. A version-3 or older payload has none of them, so
+# it is a miss (n/a until Compute missing scores).
+# 5: Eval0 and Eval. On an air-to-water heating or hybrid row the evaluation
+# block, its individual % and its mean deviations are scored on Eval (the first
+# step whose ΔCOP is not below the limit), and Eval0 carries the same cells on
+# [equilibrium end, + evaluation length]. The proposal and first-window cells
+# are gone. A version-4 or older payload is a miss (n/a until Compute missing
+# scores), so no saved-clock number is shown as an Eval number.
+# 6: external static pressure. The H / eq / Eval individual % and mean % of
+# |Pressure difference| against the profile pressure set (fixed flow only), the
+# mean |Pressure difference| on Eval, Eval0 and equilibrium, and the mixed
+# no-Eval reason (some steps below the limit, some without ΔCOP) that now
+# starts with "ΔCOP could not be computed". A version-5 or older payload is a
+# miss (n/a until Compute missing scores).
+# 7: the pressure-difference set is bar (``dp_set_bar``), the unit of the
+# stored column. Water-to-water fixed source flow
+# adds the same check on ``Pressure difference_source`` against
+# ``dp_source_set_bar``: H / eq / Eval individual % and mean %, and the mean
+# |Δp| source on Eval, Eval0 and equilibrium. A version-6 or older payload was
+# scored against a pascal set, so it is a miss (n/a until Compute missing scores).
+# 8: a cooling row's sink pressure % and mean % are scored against the cooling
+# set ``dp_cooling_set_bar`` (fixed cooling flow only), never against the
+# heating ``dp_set_bar``. A version-7 or older payload may hold a cooling
+# pressure number scored against the heating set, so it is a miss (n/a until
+# Compute missing scores). Opening a page does not recompute.
+# 9: the water-to-water source inlet temperature (Table 4, liquid heat source)
+# against the condition set's 10 °C: H / eq / Eval and S individual % (±0.5 K),
+# H / eq / Eval mean K (±0.2 K) and S mean K (±0.5 K), and the mean °C on the
+# equilibrium and Eval means and on Eval0. A version-8 or older payload has none
+# of these, so it is a miss (n/a until Compute missing scores). Opening a page
+# does not recompute.
+# 10: the water-to-water source flow (Table 4, liquid heat source, volume (mass)
+# flow, footnote d) against source_flow_set_value, fixed source flow only:
+# H / eq / Eval and S individual % (H ±2.5 %, S ±2.5 %), H / eq / Eval mean %
+# of set (±1 %) and S mean % of set (±2.5 %), and the mean source volume and
+# mass flow on the equilibrium and Eval means and on Eval0. Heating and cooling
+# rows alike. A version-9 or older payload has none of these, so it is a miss
+# (n/a until Compute missing scores). Opening a page does not recompute.
+GUIDELINE_SCORE_CACHE_VERSION = 10
 
 # The row fields that need the sheet. Everything else on a Guideline Windows row
 # — identity, kind, clock times, parent Tsup/Q/P/COP — is read from ``results``
@@ -14686,26 +15312,412 @@ GUIDELINE_PIECES_MISSING_REASON = (
     'scores were stored before the piece means existed — use Compute missing scores on this page'
 )
 
+# Operating-point means on the stored equilibrium and evaluation spans: the
+# ``_period_stats_from_df`` quantities, plus the mean of the same inlet
+# difference (T_return_emu − T_return_calc) the individual % reads. Values in
+# their own units, not deviations. The clocks are read, never moved.
+GUIDELINE_WINDOW_OP_SLOTS = ('eq', 'eval')
+GUIDELINE_WINDOW_OP_METRICS = (
+    'avg_t_db', 'avg_t_wb', 'dtreturn_avg', 'avg_t_mean_log', 'avg_volume_flow', 'avg_mass_flow',
+    'avg_dp_abs', 'avg_dp_source_abs',
+    # Mean source inlet temperature, °C (water-to-water heating only).
+    'avg_t_in_source',
+    # Mean source volume flow m³/h and mass flow kg/s (water-to-water only).
+    'avg_volume_flow_source', 'avg_mass_flow_source',
+)
+GUIDELINE_WINDOW_OP_KEYS = tuple(
+    f'{slot}_{m}' for slot in GUIDELINE_WINDOW_OP_SLOTS for m in GUIDELINE_WINDOW_OP_METRICS)
+GUIDELINE_WINDOW_OP_REASON_KEYS = tuple(f'{slot}_op_reasons' for slot in GUIDELINE_WINDOW_OP_SLOTS)
+# The evaluation span judged with the half-widths the parent Deviations page uses
+# (permissible_deviations.json): signed supply K, mean water K, capacity % of Qset.
+# Evaluation only; the equilibrium span gets none of these.
+GUIDELINE_EVAL_PARENT_QUANTITIES = ('tsup', 'tmean', 'q')
+GUIDELINE_EVAL_PARENT_KEYS = {
+    'tsup': 'eval_mean_tsup_k', 'tmean': 'eval_mean_tmean_k', 'q': 'eval_mean_q_pct',
+}
+GUIDELINE_EVAL_PARENT_BAND_KEYS = {
+    'tsup': 'mean_tsup_k', 'tmean': 'mean_tmean_k', 'q': 'mean_q_band_pct',
+}
+GUIDELINE_EVAL_NO_WINDOW = 'no evaluation window is saved'
+
+
+def _guideline_window_op_means(df_full, start, end, entry):
+    """``({metric: value}, {metric: reason})`` on one stored span. Empty = n/a, never 0.
+
+    Dry-bulb and wet-bulb follow the checks the H mean deviation applies: no
+    dry-bulb on a water source, no wet-bulb on a water source or a cooling row,
+    even when the sheet carries the column. Flow, the mean water temperature
+    and the inlet difference are plain means of the span.
+    """
+    vals = {m: None for m in GUIDELINE_WINDOW_OP_METRICS}
+    s, e = _guideline_num(start), _guideline_num(end)
+    if s is None or e is None or e <= s:
+        return vals, {m: MEAN_DEV_NO_WINDOW for m in vals}
+    if df_full is None or 'time_elapsed' not in getattr(df_full, 'columns', []):
+        return vals, {m: 'the sheet could not be read' for m in vals}
+    window = df_full[(df_full['time_elapsed'] >= s) & (df_full['time_elapsed'] <= e)]
+    if window.empty:
+        return vals, {m: 'the sheet holds no samples in this window' for m in vals}
+    stats = _period_stats_from_df(df_full, s, e)
+    dtreturn = _dtreturn_series(window)
+    raw = {m: stats.get(m) for m in GUIDELINE_WINDOW_OP_METRICS if m != 'dtreturn_avg'}
+    raw['dtreturn_avg'] = _series_mean(dtreturn) if dtreturn is not None else None
+
+    entry = _entry_with_hp_id(entry or {})
+    try:
+        applicable = _entry_applicable_checks(entry)
+    except Exception:
+        applicable = set(_ALL_CHECK_IDS)
+    blocked = {}
+    if 'db' not in applicable:
+        blocked['avg_t_db'] = 'the dry-bulb check does not apply'
+    if _entry_is_cooling(entry):
+        blocked['avg_t_wb'] = COOLING_WB_NOT_SCORED
+    elif 'wb' not in applicable:
+        blocked['avg_t_wb'] = 'the wet-bulb check does not apply'
+    # Mean |Δp| source in bar: water-to-water with a fixed source flow and a
+    # dp_source_set_bar only; otherwise n/a with that reason.
+    _src_set, src_why = _entry_dp_source_set_bar(entry)
+    if src_why:
+        blocked['avg_dp_source_abs'] = src_why
+    elif DP_SOURCE_COLUMN not in getattr(window, 'columns', []):
+        blocked['avg_dp_source_abs'] = f'the sheet has no {DP_SOURCE_COLUMN}'
+    # Mean source inlet °C: water-to-water heating rows only (the 10 °C set).
+    _tin_set, tin_why = _entry_source_inlet_set(entry)
+    if tin_why:
+        blocked['avg_t_in_source'] = tin_why
+    elif TIN_SOURCE_COLUMN not in getattr(window, 'columns', []):
+        blocked['avg_t_in_source'] = f'the sheet has no {TIN_SOURCE_COLUMN}'
+    # Mean source flow, m³/h and kg/s: water-to-water rows only (heating and
+    # cooling, any source flow mode). The value itself, not a deviation.
+    _sprofile = _entry_profile_or_none(entry)
+    for m, col in (('avg_volume_flow_source', SFLOW_COLUMNS['volume']),
+                   ('avg_mass_flow_source', SFLOW_COLUMNS['mass'])):
+        if str((_sprofile or {}).get('unit_type') or '').strip().lower() != 'water_water':
+            blocked[m] = SFLOW_NOT_WATER_WATER
+        elif col not in getattr(window, 'columns', []):
+            blocked[m] = f'the sheet has no {col}'
+
+    why = {}
+    for m in GUIDELINE_WINDOW_OP_METRICS:
+        if m in blocked:
+            why[m] = blocked[m]
+            continue
+        vals[m] = _guideline_num(raw.get(m))
+        if vals[m] is None:
+            why[m] = ('the sheet has no T_return_emu / T_return_calc' if (
+                m == 'dtreturn_avg' and dtreturn is None)
+                else 'no valid samples of this quantity in this window')
+        else:
+            why[m] = ''
+    return vals, why
+
+
+def _guideline_eval_parent_bands(cfg=None) -> dict:
+    """``{tsup, tmean, q: half-width}`` from permissible_deviations.json — the parent's bands.
+
+    ±0.5 K supply, ±0.5 K mean water, ±5 % capacity today. Read, never typed:
+    a key that is missing or not a positive number is None (uncoloured).
+    """
+    cfg = cfg if cfg is not None else load_permissible_deviations()
+    out = {}
+    for q, key in GUIDELINE_EVAL_PARENT_BAND_KEYS.items():
+        try:
+            half = float((cfg or {}).get(key))
+        except (TypeError, ValueError):
+            half = None
+        out[q] = half if (half is not None and np.isfinite(half) and half > 0) else None
+    return out
+
+
+def _guideline_eval_parent_sets(entry) -> dict:
+    """What the evaluation's supply, mean water and capacity are judged against.
+
+    The parent Deviations rules: the row's supply set (a cooling row's letter
+    ``tsup_set``, a switch point's profile outlet), the Table 3 mean water
+    temperature on a variable-flow test only, and Qset from Pdesign (the hybrid
+    load rule included). A cooling row has no Qset — its cooling capacity is
+    compared with the building load on Deviations, and the evaluation capacity
+    here is the heating one. Configuration and profiles only, no sheet.
+    """
+    entry = _entry_with_hp_id(entry or {})
+    file_name = entry.get('file_name')
+    sp = _period_stat_setpoints(entry) or {}
+    cooling = _entry_is_cooling(entry)
+    switch = _window_switch_setpoints(entry, file_name)
+    out = {'switch': switch is not None,
+           'tsup': sp.get('tsup'), 'tsup_reason': PERIOD_STAT_COLOUR_NO_SETPOINT['tsup'],
+           'tmean': sp.get('tmean'), 'tmean_reason': PERIOD_STAT_COLOUR_NO_SETPOINT['tmean'],
+           'q_set': sp.get('q_set'),
+           'q_reason': sp.get('q_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['q']}
+    try:
+        out['variable_flow'] = bool(_entry_is_variable_flow(entry))
+    except Exception:
+        out['variable_flow'] = False
+    if cooling:
+        try:
+            out['tsup'] = _entry_cooling_setpoints(entry)[1]
+        except Exception:
+            out['tsup'] = None
+        out['q_set'] = None
+        out['q_reason'] = ('cooling row — the cooling capacity is compared with the building '
+                           'load on Deviations, not this heating capacity')
+    if switch is not None:
+        if switch[0] is not None and switch[2] is None:
+            out['tsup_reason'] = HYBRID_SWITCH_NO_TSUP
+        out['tmean'] = None
+        out['tmean_reason'] = 'switch point — the mean water temperature is not scored'
+    return out
+
+
+def _guideline_eval_parent_devs(values, sets) -> dict:
+    """``{tsup, tmean, q: (signed deviation, reason)}`` of the evaluation span. Pure.
+
+    ``values`` holds the evaluation's stored supply mean, mean water temperature
+    and corrected capacity; ``sets`` comes from ``_guideline_eval_parent_sets``.
+    K for supply and mean water, % of Qset for capacity. Inside / outside is the
+    page's job, against ``_guideline_eval_parent_bands``. Missing is None, never 0.
+    """
+    values, sets = values or {}, sets or {}
+    out = {}
+    tsup, tsup_set = _guideline_num(values.get('tsup')), _guideline_num(sets.get('tsup'))
+    if tsup_set is None:
+        out['tsup'] = (None, sets.get('tsup_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['tsup'])
+    elif tsup is None:
+        out['tsup'] = (None, 'no supply mean on the evaluation window')
+    else:
+        out['tsup'] = (_guideline_num(tsup - tsup_set), '')
+
+    tmean, tmean_set = _guideline_num(values.get('tmean')), _guideline_num(sets.get('tmean'))
+    if sets.get('switch'):
+        out['tmean'] = (None, sets.get('tmean_reason')
+                        or 'switch point — the mean water temperature is not scored')
+    elif not sets.get('variable_flow'):
+        out['tmean'] = (None, 'fixed-flow test — the mean water temperature is not scored')
+    elif tmean_set is None:
+        out['tmean'] = (None, sets.get('tmean_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['tmean'])
+    elif tmean is None:
+        out['tmean'] = (None, 'no mean water temperature on the evaluation window')
+    else:
+        out['tmean'] = (_guideline_num(tmean - tmean_set), '')
+
+    q, q_set = _guideline_num(values.get('q')), _guideline_num(sets.get('q_set'))
+    if q_set is None or q_set == 0:
+        out['q'] = (None, sets.get('q_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['q'])
+    elif q is None:
+        out['q'] = (None, 'no corrected capacity on the evaluation window')
+    else:
+        out['q'] = (_guideline_num(100.0 * (q - q_set) / q_set), '')
+    return out
+
+
+# A cooling row's evaluation span: its cooling capacity and that capacity against
+# the building cooling load (part load), % of the load, coloured with the same
+# ±mean_q_band_pct as the heating capacity verdict. Evaluation only.
+GUIDELINE_EVAL_QC_KEYS = {'qc_kw': 'eval_qc_kw', 'qc_dev': 'eval_qc_dev_pct'}
+
+
+def _guideline_eval_cooling_verdict(entry, means) -> dict:
+    """``{qc_kw, qc_dev: (value, reason)}`` of a cooling row's evaluation span.
+
+    ``means`` is what ``_analysis_means_for_window`` returned for that span (None
+    when it could not be computed). The capacity is ``get_mean_cooling_capacity``
+    of those means — corrected when finite, else uncorrected, never a heating
+    field. The part load is ``_entry_cooling_load_kw`` of the row, the same one
+    Deviations uses. Missing is None with a reason, never 0.
+    """
+    entry = _entry_with_hp_id(entry or {})
+    if not _entry_is_cooling(entry):
+        try:
+            profile, _ = unit_config.resolve_profile(
+                file_name=entry.get('file_name'), hp_id=entry.get('hp_id'),
+                profile_id=entry.get('profile_id'))
+        except Exception:
+            profile = None
+        if str((profile or {}).get('unit_type') or '').strip() == 'water_water':
+            why = 'water-to-water heating row — the cooling capacity is checked on cooling rows only'
+        else:
+            why = 'heating row — the cooling capacity is checked on cooling rows only'
+        return {'qc_kw': (None, why), 'qc_dev': (None, why)}
+    if means is None:
+        why = 'the evaluation means could not be computed from the sheet'
+        return {'qc_kw': (None, why), 'qc_dev': (None, why)}
+    qc = get_mean_cooling_capacity(means)
+    if qc is None:
+        why = 'the sheet has no cooling capacity in the evaluation window'
+        return {'qc_kw': (None, why), 'qc_dev': (None, why)}
+    out = {'qc_kw': (qc, '')}
+    load = _guideline_num(_entry_cooling_load_kw(entry))
+    if load is None or load == 0:
+        # The design capacity is read only inside the cooling-load formula, so the
+        # hover names both ways that load can be missing instead of re-reading it.
+        out['qc_dev'] = (None, 'no cooling part load: the profile has no design cooling capacity, '
+                               'or the letter has no cooling dry-bulb set above 16 °C')
+    else:
+        out['qc_dev'] = (_guideline_num(100.0 * (qc - load) / load), '')
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Eval0 and Eval: the two evaluation spans of a sliding row.
+#
+# Eval0 is [saved equilibrium end, + this row's evaluation length]. Eval is the
+# first step of the ΔCOP figure (``_interval_walk_starts``) whose ΔCOP, webapp
+# sign, is not below −``delta_cop_pct``. Exactly −limit passes. A step that
+# overlaps a stored defrost ends the search. Permissible deviations do not
+# decide the window: they are scored on Eval for the analyst to read.
+#
+# Scoring never writes ``cycle_periods``. The saved evaluation clock stays where
+# it is; on a row Apply just wrote, it already is Eval0. Air-to-water heating and
+# hybrid only: water-to-water and air-to-water cooling keep one evaluation block
+# on the saved clock, with no Eval0 values and no search.
+# ---------------------------------------------------------------------------
+# The cells one evaluation block carries: supply, heating capacity, cooling
+# capacity, power, COP, the six operating means, the parent-band comparisons
+# (supply, mean water, capacity, cooling capacity) and ΔCOP.
+GUIDELINE_EVAL_BLOCK_CELLS = (
+    'tsup', 'q', 'qc_kw', 'p', 'cop',
+) + GUIDELINE_WINDOW_OP_METRICS + (
+    'mean_tsup_k', 'mean_tmean_k', 'mean_q_pct', 'qc_dev_pct', 'delta_cop',
+)
+GUIDELINE_EVAL0_KEYS = tuple(f'eval0_{c}' for c in GUIDELINE_EVAL_BLOCK_CELLS)
+# Where each Eval cell already lives on a row, and the reason dict and key that
+# explain it when empty. The Eval block keeps its stored names.
+GUIDELINE_EVAL_BLOCK_ROW_KEYS = {
+    'tsup': ('eval_tsup', 'eval_block_reasons', 'tsup'),
+    'q': ('eval_q', 'eval_block_reasons', 'q'),
+    'qc_kw': ('eval_qc_kw', 'eval_qc_reasons', 'qc_kw'),
+    'p': ('eval_p', 'eval_block_reasons', 'p'),
+    'cop': ('eval_cop', 'eval_block_reasons', 'cop'),
+    **{m: (f'eval_{m}', 'eval_op_reasons', m) for m in GUIDELINE_WINDOW_OP_METRICS},
+    'mean_tsup_k': ('eval_mean_tsup_k', 'eval_parent_reasons', 'tsup'),
+    'mean_tmean_k': ('eval_mean_tmean_k', 'eval_parent_reasons', 'tmean'),
+    'mean_q_pct': ('eval_mean_q_pct', 'eval_parent_reasons', 'q'),
+    'qc_dev_pct': ('eval_qc_dev_pct', 'eval_qc_reasons', 'qc_dev'),
+}
+# The two spans themselves. Stored so the Deviations figure can shade Eval
+# without a workbook, and so the CSV says where each block was read.
+GUIDELINE_EVAL_SPAN_KEYS = ('eval0_start', 'eval0_end', 'eval_span_start', 'eval_span_end')
+GUIDELINE_EVAL0_NO_SLIDE = ('water-to-water and air-to-water cooling rows do not slide — '
+                            'one evaluation block on the saved clock')
+
+
+def _guideline_eval_search(eq_end, h_end, eval_s, step_s, defrost_spans, limit_pct,
+                           delta_cop) -> dict:
+    """Eval0 and Eval of one sliding row. Pure given ``delta_cop``.
+
+    ``delta_cop(start, end)`` returns ``_interval_delta_cop``'s dict. Returns
+    ``{eval0, start, end, reason, eval0_reason, tried, delta_cop}``: ``eval0``
+    is ``(eq_end, eq_end + eval_s)`` or None; ``start`` / ``end`` is Eval or
+    None, with ``reason`` saying why; ``delta_cop`` is Eval's own ΔCOP dict.
+
+    A candidate passes when its ΔCOP is not below −``limit_pct`` (−limit itself
+    passes). A missing ΔCOP does not pass. A candidate that overlaps a stored
+    defrost ends the search before it is tested.
+    """
+    out = {'eval0': None, 'start': None, 'end': None, 'reason': '', 'eval0_reason': '',
+           'tried': 0, 'delta_cop': None}
+    eq_end, h_end = _guideline_num(eq_end), _guideline_num(h_end)
+    if eq_end is None:
+        out['reason'] = out['eval0_reason'] = 'no equilibrium window is saved'
+        return out
+    if h_end is None:
+        out['reason'] = out['eval0_reason'] = 'no heating window is saved'
+        return out
+    starts = _interval_walk_starts(eq_end, h_end, eval_s, step_s)
+    if not starts:
+        out['reason'] = out['eval0_reason'] = (
+            f'the heating stretch after the equilibrium end ({max(h_end - eq_end, 0.0) / 60.0:.1f} min) '
+            f"is shorter than this row's evaluation length ({eval_s / 60.0:g} min)")
+        return out
+    out['eval0'] = (float(eq_end), float(eq_end) + float(eval_s))
+    limit = _guideline_num(limit_pct)
+    if limit is None:
+        out['reason'] = 'no ΔCOP limit is configured'
+        return out
+    limit = abs(limit)
+
+    stopped, n_below, missing = None, 0, []
+    for start in starts:
+        end = start + eval_s
+        hit = _spans_overlap(start, end, defrost_spans)
+        if hit is not None:
+            stopped = hit
+            break
+        out['tried'] += 1
+        dc = delta_cop(start, end) or {}
+        value = _guideline_num(dc.get('value_pct'))
+        if value is None:
+            missing.append(str(dc.get('reason') or 'no value'))
+            continue
+        if value >= -limit:
+            out['start'], out['end'] = float(start), float(end)
+            out['delta_cop'] = dc
+            return out
+        n_below += 1
+
+    if out['tried'] == 0 and stopped is not None:
+        out['reason'] = (f'the first step overlaps a stored defrost '
+                         f'({stopped[0]:.0f}–{stopped[1]:.0f} s), so no step was tested')
+        return out
+    if n_below and not missing:
+        why = f'every step is below −{limit:g} % ΔCOP'
+    elif n_below:
+        # Mixed: some steps failed, some could not be judged. Not "every step".
+        why = (f'ΔCOP could not be computed: {missing[0]} '
+               f'({n_below} step(s) below −{limit:g} %, {len(missing)} step(s) without ΔCOP)')
+    else:
+        why = f'ΔCOP could not be computed: {missing[0] if missing else "no value"}'
+    if stopped is not None:
+        why += (f'; the search stopped at a stored defrost '
+                f'({stopped[0]:.0f}–{stopped[1]:.0f} s)')
+    out['reason'] = why
+    return out
+
+
+def _spans_overlap(start, end, spans, eps=1e-6) -> tuple | None:
+    """The first ``(a, b)`` in ``spans`` that overlaps ``[start, end]`` by more than a touch."""
+    for a, b in _clean_interval_spans(spans):
+        if start < b - eps and end > a + eps:
+            return (a, b)
+    return None
+
+
 GUIDELINE_SCORE_VALUE_KEYS = (
     'eval_tsup', 'eval_q', 'eval_p', 'eval_cop',
     'h_dtreturn_pct', 'eq_dtreturn_pct', 'eval_dtreturn_pct',
     'h_db_pct', 'eq_db_pct', 'eval_db_pct',
     'h_wb_pct', 'eq_wb_pct', 'eval_wb_pct',
     'h_flow_pct', 'eq_flow_pct', 'eval_flow_pct',
+    'h_dp_pct', 'eq_dp_pct', 'eval_dp_pct',
+    'h_dps_pct', 'eq_dps_pct', 'eval_dps_pct',
+    'h_tins_pct', 'eq_tins_pct', 'eval_tins_pct',
+    'h_sflow_pct', 'eq_sflow_pct', 'eval_sflow_pct',
     'd_db_pct', 'd_dtreturn_pct',
-    's_db_pct', 's_wb_pct', 's_flow_pct', 's_dtreturn_pct',
-    'h_mean_db_k', 'h_mean_wb_k', 'h_mean_dtreturn_k', 'h_mean_flow_pct',
+    's_db_pct', 's_wb_pct', 's_flow_pct', 's_dtreturn_pct', 's_tins_pct', 's_sflow_pct',
+    'h_mean_db_k', 'h_mean_wb_k', 'h_mean_dtreturn_k', 'h_mean_flow_pct', 'h_mean_dp_pct',
+    'h_mean_dps_pct', 'h_mean_tins_k', 'h_mean_sflow_pct',
     'd_mean_db_k', 'd_mean_wb_k',
-    's_mean_db_k', 's_mean_wb_k', 's_mean_flow_pct',
+    's_mean_db_k', 's_mean_wb_k', 's_mean_flow_pct', 's_mean_tins_k', 's_mean_sflow_pct',
+    'eq_mean_db_k', 'eq_mean_wb_k', 'eq_mean_dtreturn_k', 'eq_mean_flow_pct', 'eq_mean_dp_pct',
+    'eq_mean_dps_pct', 'eq_mean_tins_k', 'eq_mean_sflow_pct',
+    'eval_mean_db_k', 'eval_mean_wb_k', 'eval_mean_dtreturn_k', 'eval_mean_flow_pct',
+    'eval_mean_dp_pct', 'eval_mean_dps_pct', 'eval_mean_tins_k', 'eval_mean_sflow_pct',
     'eval_delta_cop',
-) + GUIDELINE_DELTA_COP_AUDIT_KEYS + GUIDELINE_PIECE_VALUE_KEYS + DB_MINUS_WB_VALUE_KEYS
+) + (GUIDELINE_DELTA_COP_AUDIT_KEYS + GUIDELINE_PIECE_VALUE_KEYS + DB_MINUS_WB_VALUE_KEYS
+     + GUIDELINE_WINDOW_OP_KEYS + tuple(GUIDELINE_EVAL_PARENT_KEYS.values())
+     + tuple(GUIDELINE_EVAL_QC_KEYS.values())
+     + GUIDELINE_EVAL_SPAN_KEYS + GUIDELINE_EVAL0_KEYS)
 # The hover text beside those numbers. Stored with them, so an n/a cell keeps
 # saying *why* it is empty after a restart instead of turning into a bare blank.
 GUIDELINE_SCORE_REASON_KEYS = (
-    'dtreturn_reasons', 'db_reasons', 'wb_reasons', 'flow_reasons', 'd_reasons', 's_reasons',
+    'dtreturn_reasons', 'db_reasons', 'wb_reasons', 'flow_reasons', 'dp_reasons',
+    'dps_reasons', 'tins_reasons', 'sflow_reasons', 'd_reasons', 's_reasons',
     'h_mean_reasons', 'd_mean_reasons', 's_mean_reasons', 'piece_reasons', 'dbwb_reasons',
-)
-GUIDELINE_SCORE_TEXT_KEYS = ('delta_cop_reason', 'note')
+    'eq_mean_reasons', 'eval_mean_reasons', 'eval_parent_reasons', 'eval_qc_reasons',
+    'eval_block_reasons', 'eval0_reasons',
+) + GUIDELINE_WINDOW_OP_REASON_KEYS
+GUIDELINE_SCORE_TEXT_KEYS = ('delta_cop_reason', 'note', 'eval_span_reason')
 
 GUIDELINE_SCORES_MISSING_REASON = (
     'no interval scores are stored for this entry yet — use Compute missing scores on this page'
@@ -14988,6 +16000,7 @@ def _apply_guideline_score_payload(row, payload) -> None:
         if isinstance(stored, dict):
             row[k] = {str(a): str(b or '') for a, b in stored.items()}
     row['delta_cop_reason'] = str(payload.get('delta_cop_reason') or '')
+    row['eval_span_reason'] = str(payload.get('eval_span_reason') or '')
     note = str(payload.get('note') or '')
     if note:
         row['note'] = note
@@ -15005,12 +16018,20 @@ def _guideline_scores_missing(row, reason=GUIDELINE_SCORES_MISSING_REASON, ev=No
         row[k] = None
     if ev is not None:
         row['eval_tsup'] = _guideline_num(ev.get('avg_ts_buh'))
-    for slot_key in ('dtreturn_reasons', 'db_reasons', 'wb_reasons', 'flow_reasons'):
+    for slot_key in ('dtreturn_reasons', 'db_reasons', 'wb_reasons', 'flow_reasons', 'dp_reasons',
+                     'dps_reasons', 'tins_reasons', 'sflow_reasons'):
         row[slot_key] = {slot: reason for slot in ('h', 'eq', 'eval')}
     row['d_reasons'] = {k: reason for k in ('db', 'dtreturn')}
-    row['s_reasons'] = {k: reason for k in ('db', 'wb', 'flow', 'dtreturn')}
-    for iv in ('H', 'D', 'S'):
+    row['s_reasons'] = {k: reason for k in ('db', 'wb', 'flow', 'dtreturn', 'tins', 'sflow')}
+    for iv in ('H', 'D', 'S', 'EQ', 'EVAL'):
         row[MEAN_DEV_REASON_KEYS[iv]] = _mean_dev_reason_defaults(iv, reason)
+    for slot in GUIDELINE_WINDOW_OP_SLOTS:
+        row[f'{slot}_op_reasons'] = {m: reason for m in GUIDELINE_WINDOW_OP_METRICS}
+    row['eval_parent_reasons'] = {q: reason for q in GUIDELINE_EVAL_PARENT_QUANTITIES}
+    row['eval_qc_reasons'] = {q: reason for q in GUIDELINE_EVAL_QC_KEYS}
+    row['eval_block_reasons'] = {q: reason for q in ('tsup', 'q', 'p', 'cop')}
+    row['eval0_reasons'] = {c: reason for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    row['eval_span_reason'] = reason
     row['piece_reasons'] = {slot: reason for slot in GUIDELINE_PIECE_SLOTS}
     row['dbwb_reasons'] = {slot: reason for slot in DB_MINUS_WB_SLOTS}
     row['delta_cop_reason'] = reason
@@ -15094,7 +16115,11 @@ def _guideline_cooling_unscored(row, reason=COOLING_NOT_SCORED, keep_flow=False,
     The flow cells are kept only with ``keep_flow`` (scored against the stored
     fixed cooling flow, see ``_guideline_cooling_flow_state``); otherwise they
     are emptied with ``flow_reason``. ΔCOP, the evaluation means and the pieces
-    are not touched.
+    are not touched. The sink pressure mean % (``dp``) is not touched either:
+    since cache version 8 it is scored against ``dp_cooling_set_bar`` on a
+    fixed-flow cooling row, and the scorer leaves it n/a with the reason
+    otherwise. The water-to-water source flow cells (``sflow``, individual and
+    mean) are never touched: Table 4's H or C cell scores them on cooling too.
     """
     flow_reason = flow_reason or reason
     dtreturn_reason = dtreturn_reason or reason
@@ -15131,14 +16156,27 @@ def _guideline_cooling_unscored(row, reason=COOLING_NOT_SCORED, keep_flow=False,
             continue
         row[f's_{k}_pct'] = None
         row.setdefault('s_reasons', {})[k] = _why(k)
+    # Source inlet temperature: a heating water-to-water check, never kept on a
+    # cooling row (individual here, mean in the loop below).
+    for slot in ('h', 'eq', 'eval'):
+        row[f'{slot}_tins_pct'] = None
+        row.setdefault('tins_reasons', {})[slot] = TIN_SOURCE_COOLING
+    row['s_tins_pct'] = None
+    row.setdefault('s_reasons', {})['tins'] = TIN_SOURCE_COOLING
     for iv, keys in MEAN_DEV_ROW_KEYS.items():
         reasons = row.setdefault(MEAN_DEV_REASON_KEYS[iv], {})
         for quantity, key in keys.items():
+            # The water-to-water source flow ('sflow', since cache version 10)
+            # is scored on a cooling row by the same rule as on heating, so its
+            # cells are never emptied here (individual cells are not touched above).
+            if quantity in ('dp', 'sflow'):
+                continue
             # Interval D is heating only: its mean dry-bulb is never kept.
             if _kept(quantity) and not (iv == 'D' and quantity == 'db'):
                 continue
             row[key] = None
             reasons[quantity] = (COOLING_DB_NO_D if (iv == 'D' and quantity == 'db')
+                                 else TIN_SOURCE_COOLING if quantity == 'tins'
                                  else _why(quantity))
 
 
@@ -15233,15 +16271,44 @@ def _guideline_row_base(entry, periods, lengths, index=None):
         'h_db_pct': None, 'eq_db_pct': None, 'eval_db_pct': None,
         'h_wb_pct': None, 'eq_wb_pct': None, 'eval_wb_pct': None,
         'h_flow_pct': None, 'eq_flow_pct': None, 'eval_flow_pct': None,
+        'h_dp_pct': None, 'eq_dp_pct': None, 'eval_dp_pct': None,
+        'h_dps_pct': None, 'eq_dps_pct': None, 'eval_dps_pct': None,
+        # Water-to-water source inlet temperature, % of samples outside ±0.5 K.
+        'h_tins_pct': None, 'eq_tins_pct': None, 'eval_tins_pct': None,
         'd_db_pct': None, 'd_dtreturn_pct': None,
         's_db_pct': None, 's_wb_pct': None, 's_flow_pct': None, 's_dtreturn_pct': None,
+        's_tins_pct': None,
         # One signed **mean** per interval — K for DB / WB /
         # Tsup / dTreturn, % of set for flow. A different quantity from the
         # individual shares above, with its own mean half-widths.
         'h_mean_db_k': None, 'h_mean_wb_k': None,
-        'h_mean_dtreturn_k': None, 'h_mean_flow_pct': None,
+        'h_mean_dtreturn_k': None, 'h_mean_flow_pct': None, 'h_mean_dp_pct': None,
+        'h_mean_dps_pct': None, 'h_mean_tins_k': None,
         'd_mean_db_k': None, 'd_mean_wb_k': None,
         's_mean_db_k': None, 's_mean_wb_k': None, 's_mean_flow_pct': None,
+        's_mean_tins_k': None,
+        # The stored equilibrium / evaluation spans: H's mean deviations, their
+        # operating-point means, and (evaluation only) supply / mean water /
+        # capacity against the parent bands. Filled from the sheet on scoring.
+        **{k: None for k in MEAN_DEV_ROW_KEYS['EQ'].values()},
+        **{k: None for k in MEAN_DEV_ROW_KEYS['EVAL'].values()},
+        **{k: None for k in GUIDELINE_WINDOW_OP_KEYS},
+        **{k: None for k in GUIDELINE_EVAL_PARENT_KEYS.values()},
+        **{k: None for k in GUIDELINE_EVAL_QC_KEYS.values()},
+        'eval_qc_reasons': {q: GUIDELINE_EVAL_NO_WINDOW for q in GUIDELINE_EVAL_QC_KEYS},
+        # Eval0 = [eq end, eq end + eval length] and Eval = the first step whose
+        # ΔCOP passes, with Eval0's own block of cells. Scoring fills them; the
+        # saved evaluation clock is never moved by that.
+        **{k: None for k in GUIDELINE_EVAL_SPAN_KEYS},
+        'eval_span_reason': '',
+        **{k: None for k in GUIDELINE_EVAL0_KEYS},
+        'eval0_reasons': {c: '' for c in GUIDELINE_EVAL_BLOCK_CELLS},
+        'eval_block_reasons': {q: '' for q in ('tsup', 'q', 'p', 'cop')},
+        'eq_mean_reasons': _mean_dev_reason_defaults('EQ', 'no equilibrium window is saved'),
+        'eval_mean_reasons': _mean_dev_reason_defaults('EVAL', GUIDELINE_EVAL_NO_WINDOW),
+        'eq_op_reasons': {m: 'no equilibrium window is saved' for m in GUIDELINE_WINDOW_OP_METRICS},
+        'eval_op_reasons': {m: GUIDELINE_EVAL_NO_WINDOW for m in GUIDELINE_WINDOW_OP_METRICS},
+        'eval_parent_reasons': {q: GUIDELINE_EVAL_NO_WINDOW for q in GUIDELINE_EVAL_PARENT_QUANTITIES},
         # Dry-bulb minus wet-bulb against its 1 K target: H mean, S individual,
         # S mean only. No D, equilibrium or evaluation cell exists for it.
         **{k: None for k in DB_MINUS_WB_VALUE_KEYS},
@@ -15255,6 +16322,7 @@ def _guideline_row_base(entry, periods, lengths, index=None):
         **{k: None for k in GUIDELINE_PIECE_VALUE_KEYS},
         'piece_reasons': {},
         'dtreturn_reasons': {}, 'db_reasons': {}, 'wb_reasons': {}, 'flow_reasons': {},
+        'dp_reasons': {}, 'dps_reasons': {}, 'tins_reasons': {}, 'sflow_reasons': {},
         'd_reasons': {}, 's_reasons': {},
         'h_mean_reasons': _mean_dev_reason_defaults('H'),
         'd_mean_reasons': _mean_dev_reason_defaults('D'),
@@ -15276,6 +16344,14 @@ def _guideline_row_base(entry, periods, lengths, index=None):
             row[f'{prefix}{i}_start'] = _guideline_num(span['start_time'])
             row[f'{prefix}{i}_end'] = _guideline_num(span['end_time'])
 
+    # This row's own eq / eval pair (water-to-water 30 / 35, cooling 60 / 35,
+    # else the JSON pair). ``lengths`` is kept for the buffer-only callers.
+    row_lengths = _guideline_lengths_for_row(entry)
+    row['eq_min'] = row_lengths['eq_min']
+    row['eval_min'] = row_lengths['eval_min']
+    # The walking ΔCOP figure and the stored ΔCOP cell: air-to-water heating and hybrid only.
+    row['delta_cop_walk'] = bool(row_lengths['delta_cop'])
+
     if kind == 'unknown':
         row['note'] = 'No guideline clocks saved — save them on Cycle Extract first.'
     elif kind == 'on_off':
@@ -15284,9 +16360,9 @@ def _guideline_row_base(entry, periods, lengths, index=None):
         h_len = None
         if row['h_start'] is not None and row['h_end'] is not None:
             h_len = row['h_end'] - row['h_start']
-        if h_len is not None and h_len < lengths['eq_s'] + lengths['eval_s']:
-            row['note'] = (f"H is shorter than eq {lengths['eq_min']:g} min + "
-                           f"eval {lengths['eval_min']:g} min — no evaluation window stored.")
+        if h_len is not None and h_len < row_lengths['eq_s'] + row_lengths['eval_s']:
+            row['note'] = (f"H is shorter than eq {row_lengths['eq_min']:g} min + "
+                           f"eval {row_lengths['eval_min']:g} min — no evaluation window stored.")
         else:
             row['note'] = 'No evaluation window stored for this entry.'
 
@@ -15439,6 +16515,195 @@ def _apply_guideline_pieces(row, parent, df_sheet, df_full, file_name,
     row['piece_reasons'] = {slot: str(reasons.get(slot) or '') for slot in GUIDELINE_PIECE_SLOTS}
 
 
+def _guideline_eval0_not_slide(row) -> None:
+    """Water-to-water and cooling rows: no Eval0 values and no search, whatever is cached."""
+    for k in GUIDELINE_EVAL0_KEYS + GUIDELINE_EVAL_SPAN_KEYS:
+        row[k] = None
+    row['eval0_reasons'] = {c: GUIDELINE_EVAL0_NO_SLIDE for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    row['eval_span_reason'] = GUIDELINE_EVAL0_NO_SLIDE
+
+
+def _guideline_span_block(ctx, parent, start, end, walk, delta_cop=None,
+                          tsup_fallback=None) -> tuple:
+    """``(values, reasons, extra)`` of one evaluation block on ``[start, end]``.
+
+    The cells of ``GUIDELINE_EVAL_BLOCK_CELLS``, computed exactly as the saved
+    evaluation's block always was: analysis-time supply / Q / P / COP (stored
+    series as the fallback), the operating means, the parent-band comparisons,
+    the cooling capacity and, on a sliding row, ΔCOP. Eval0 and Eval both go
+    through here, so the same span gives the same numbers in both blocks.
+
+    ``delta_cop`` is an already computed ``_interval_delta_cop`` dict for this
+    span (the search's), so it is not computed twice. ``tsup_fallback`` is the
+    saved evaluation's stored supply mean, used only on a non-sliding row when
+    the sheet holds no value at all. ``extra`` is ``{means, delta_cop, note}``.
+    """
+    vals = {c: None for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    why = {c: '' for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    note = ''
+    file_name = ctx['file_name']
+    profile = ctx['profile']
+    stf, etf = float(start), float(end)
+
+    if walk:
+        if delta_cop is None:
+            delta_cop = _interval_delta_cop(file_name, ctx['data_set'], stf, etf,
+                                            ctx['interval_cfg'], ctx['sheets'], profile=profile)
+        vals['delta_cop'] = _guideline_num(delta_cop.get('value_pct'))
+        why['delta_cop'] = (delta_cop.get('reason') or '') if vals['delta_cop'] is None else ''
+    else:
+        delta_cop = None
+        why['delta_cop'] = GUIDELINE_DELTA_COP_NOT_SCORED
+
+    means = None
+    if ctx['df_sheet'] is not None:
+        means = _analysis_means_for_window(ctx['df_sheet'], file_name, stf, etf,
+                                           ctx['lab_corr_missing'], profile=profile)
+    if means is not None:
+        vals['tsup'] = _guideline_num(get_mean_supply_for_deviations(means))
+        vals['q'] = _guideline_num(get_mean_q_for_deviations(means))
+        vals['p'] = _guideline_num(get_mean_p_for_deviations(means))
+        vals['cop'] = _guideline_num(get_mean_cop_for_deviations(means))
+    else:
+        # Last resort: the stored series themselves. A sheet that already
+        # carries QCorrwBUH / lab-corrected Q and P still answers here.
+        stats = _period_stats_from_df(ctx['df_full'], stf, etf)
+        vals['tsup'] = _guideline_num(stats.get('avg_ts_buh'))
+        vals['q'] = _guideline_num(stats.get('avg_q_corr_wbuh'))
+        vals['p'] = _guideline_num(stats.get('avg_p_corr_wbuh'))
+        vals['cop'] = _guideline_num(stats.get('avg_cop_corr_wbuh'))
+        if ctx['prep_reason'] and any(vals[k] is None for k in ('q', 'p', 'cop')):
+            note = f"Evaluation Q/P/COP need the entry's own quantities: {ctx['prep_reason']}."
+    if all(vals[k] is None for k in ('tsup', 'q', 'p', 'cop')):
+        for k in ('tsup', 'q', 'p', 'cop'):
+            why[k] = 'the sheet holds no values in this window'
+        vals['tsup'] = _guideline_num(tsup_fallback)
+        if vals['tsup'] is not None:
+            why['tsup'] = ''
+        note = 'Evaluation window stored, but the sheet holds no values in it.'
+    else:
+        qpc_why = (f"Q / P / COP need the entry's own quantities: {ctx['prep_reason']}"
+                   if ctx['prep_reason'] else 'Q / P / COP could not be computed on this window')
+        for k in ('q', 'p', 'cop'):
+            why[k] = qpc_why if vals[k] is None else ''
+        why['tsup'] = 'no supply mean in this window' if vals['tsup'] is None else ''
+
+    op_vals, op_why = _guideline_window_op_means(ctx['df_full'], stf, etf, parent)
+    for m in GUIDELINE_WINDOW_OP_METRICS:
+        vals[m] = op_vals.get(m)
+        why[m] = str(op_why.get(m) or '')
+
+    # Supply, mean water and capacity against the parent bands. Supply and
+    # capacity are the corrected pair above.
+    try:
+        parent_sets = _guideline_eval_parent_sets(parent)
+    except Exception as e:
+        msg = f'the setpoints could not be resolved: {e}'
+        parent_sets = {'tsup_reason': msg, 'tmean_reason': msg, 'q_reason': msg}
+    verdicts = _guideline_eval_parent_devs(
+        {'tsup': vals['tsup'], 'tmean': vals.get('avg_t_mean_log'), 'q': vals['q']}, parent_sets)
+    for q, cell in (('tsup', 'mean_tsup_k'), ('tmean', 'mean_tmean_k'), ('q', 'mean_q_pct')):
+        vals[cell], why[cell] = verdicts[q]
+
+    # Cooling capacity of the same span against the part load (cooling rows only).
+    try:
+        qc_verdict = _guideline_eval_cooling_verdict(parent, means)
+    except Exception as e:
+        msg = f'the cooling load could not be resolved: {e}'
+        qc_verdict = {q: (None, msg) for q in GUIDELINE_EVAL_QC_KEYS}
+    vals['qc_kw'], why['qc_kw'] = qc_verdict['qc_kw']
+    vals['qc_dev_pct'], why['qc_dev_pct'] = qc_verdict['qc_dev']
+
+    vals = {c: _guideline_num(v) for c, v in vals.items()}
+    why = {c: ('' if vals[c] is not None else str(why.get(c) or 'no value'))
+           for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    return vals, why, {'means': means, 'delta_cop': delta_cop, 'note': note}
+
+
+def _guideline_put_eval_block(row, vals, why, delta_cop) -> None:
+    """Write one block onto the row's Eval cells (the stored ``eval_*`` names)."""
+    for cell, (key, reason_key, reason_cell) in GUIDELINE_EVAL_BLOCK_ROW_KEYS.items():
+        row[key] = _guideline_num(vals.get(cell))
+        row.setdefault(reason_key, {})[reason_cell] = str(why.get(cell) or '')
+    row['eval_delta_cop'] = _guideline_num(vals.get('delta_cop'))
+    row['delta_cop_reason'] = str(why.get('delta_cop') or '')
+    for k in GUIDELINE_DELTA_COP_AUDIT_KEYS:
+        row[k] = None
+    if delta_cop is not None:
+        _apply_delta_cop_audit(row, delta_cop)
+
+
+def _guideline_eval_empty(row, parent, reason) -> None:
+    """Every Eval cell of a sliding row empty with one reason: no Eval was found.
+
+    The block, its individual %, its mean deviations and its ΔCOP. Cooling
+    capacity keeps the reason it always has on a heating or hybrid row.
+    """
+    for cell, (key, reason_key, reason_cell) in GUIDELINE_EVAL_BLOCK_ROW_KEYS.items():
+        row[key] = None
+        row.setdefault(reason_key, {})[reason_cell] = reason
+    try:
+        qc = _guideline_eval_cooling_verdict(parent, None)
+        row['eval_qc_reasons'] = {'qc_kw': qc['qc_kw'][1], 'qc_dev': qc['qc_dev'][1]}
+    except Exception:
+        pass
+    row['eval_delta_cop'] = None
+    row['delta_cop_reason'] = reason
+    for k in GUIDELINE_DELTA_COP_AUDIT_KEYS:
+        row[k] = None
+    for metric in ('dtreturn', 'db', 'wb', 'flow', 'tins', 'sflow'):
+        row[f'eval_{metric}_pct'] = None
+        row.setdefault(f'{metric}_reasons', {})['eval'] = reason
+    _apply_mean_devs(row, 'EVAL', _mean_dev_na('EVAL', reason))
+
+
+def _apply_eval0_and_search(row, parent, ctx) -> dict:
+    """Find Eval0 and Eval of one sliding row and fill the Eval0 block.
+
+    ``ctx`` carries the sheet frames and configuration the scoring loop already
+    holds (``df_sheet``, ``df_full``, ``file_name``, ``data_set``, ``sheets``,
+    ``interval_cfg``, ``lab_corr_missing``, ``prep_reason``, ``profile``).
+    Returns the search result; ``row['eval_span_start']`` / ``row['eval_span_end']``
+    are Eval, or None with ``row['eval_span_reason']``. Nothing is written to
+    ``cycle_periods``: the saved evaluation clock is not touched.
+    """
+    cfg = ctx['interval_cfg']
+    eval_s = float(row.get('eval_min') or 0.0) * 60.0
+    step_s = float(cfg['delta_cop_slice_min']) * 60.0
+    memo = {}
+
+    def _delta_cop(s, e):
+        key = (round(float(s), 3), round(float(e), 3))
+        if key not in memo:
+            memo[key] = _interval_delta_cop(ctx['file_name'], ctx['data_set'], s, e, cfg,
+                                            ctx['sheets'], profile=ctx['profile'])
+        return memo[key]
+
+    found = _guideline_eval_search(row.get('eq_end'), row.get('h_end'), eval_s, step_s,
+                                   _spans_from_row(row, 'd'), cfg['delta_cop_pct'], _delta_cop)
+    eval0 = found['eval0']
+    row['eval0_start'] = _guideline_num(eval0[0]) if eval0 else None
+    row['eval0_end'] = _guideline_num(eval0[1]) if eval0 else None
+    row['eval_span_start'] = _guideline_num(found['start'])
+    row['eval_span_end'] = _guideline_num(found['end'])
+    row['eval_span_reason'] = '' if row['eval_span_start'] is not None else str(found['reason'] or '')
+
+    if eval0 is None:
+        for k in GUIDELINE_EVAL0_KEYS:
+            row[k] = None
+        row['eval0_reasons'] = {c: str(found['eval0_reason'] or 'no value')
+                                for c in GUIDELINE_EVAL_BLOCK_CELLS}
+    else:
+        vals, why, _extra = _guideline_span_block(
+            ctx, parent, eval0[0], eval0[1], True,
+            delta_cop=_delta_cop(eval0[0], eval0[1]))
+        for c in GUIDELINE_EVAL_BLOCK_CELLS:
+            row[f'eval0_{c}'] = vals[c]
+        row['eval0_reasons'] = dict(why)
+    found['delta_cop_of'] = _delta_cop
+    return found
+
+
 def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
                                    interval_cfg=None, dt_bands=None) -> None:
     """Score the rows of one sheet in place — the only place the numbers are made.
@@ -15465,7 +16730,8 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
     if df_full is None:
         unread = 'the sheet could not be read'
         for row, ev, dt_windows in items:
-            _guideline_scores_missing(row, unread, ev)
+            # A sliding row's Eval is not the saved clock: no stored mean stands in.
+            _guideline_scores_missing(row, unread, None if row.get('delta_cop_walk') else ev)
             if ev is not None:
                 row['note'] = 'Evaluation window stored, but its sheet could not be read.'
         return
@@ -15496,6 +16762,24 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
             # Same parent-window series as /calculate_deviations. dTreturn keeps
             # the raw sheet (T_return_emu / T_return_calc are there already).
             df_dev = _series_for_entry_deviations(parent, df_full)
+            pump_profile = _entry_pump_profile(parent)
+            block_ctx = {
+                'df_sheet': df_sheet, 'df_full': df_full, 'file_name': file_name,
+                'data_set': data_set, 'sheets': sheets, 'interval_cfg': interval_cfg,
+                'lab_corr_missing': lab_corr_missing, 'prep_reason': prep_reason,
+                'profile': pump_profile}
+            # Air-to-water heating and hybrid slide: Eval0 at the equilibrium end,
+            # Eval at the first step whose ΔCOP passes. Every evaluation cell
+            # below — individual %, mean deviations, the block — is read on Eval.
+            # Water-to-water and cooling keep the saved evaluation clock.
+            slide = bool(row.get('delta_cop_walk'))
+            search = None
+            if slide:
+                search = _apply_eval0_and_search(row, parent, block_ctx)
+                dt_windows = dict(dt_windows)
+                dt_windows['eval'] = (row['eval_span_start'], row['eval_span_end'])
+            else:
+                _guideline_eval0_not_slide(row)
             for slot, (w_start, w_end) in dt_windows.items():
                 # Heating and cooling alike: H / eq / eval inlet widths (±0.5 K).
                 pct, reason = _window_dtreturn_pct(df_full, w_start, w_end, dt_bands[slot])
@@ -15505,8 +16789,8 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
                 # those two reuse H for DB / WB / flow by design.
                 hband = _window_h_band_pcts(
                     df_dev, row['file_name'], row['data_set'], w_start, w_end, parent,
-                    spec=spec_h)
-                for metric in ('db', 'wb', 'flow'):
+                    spec=spec_h, df_raw=df_full)
+                for metric in ('db', 'wb', 'flow', 'sflow', 'dp', 'dps', 'tins'):
                     val, why = hband[metric]
                     row[f'{slot}_{metric}_pct'] = val
                     row[f'{metric}_reasons'][slot] = why
@@ -15521,14 +16805,16 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
             s_pcts = _window_ds_band_pcts(
                 df_dev, df_full, _spans_from_row(row, 's'), spec_s, parent,
                 row['file_name'], row['data_set'],
-                ('db', 'wb', 'flow', 'dtreturn'))
+                ('db', 'wb', 'flow', 'dtreturn', 'tins', 'sflow'))
             if row['kind'] != 'on_off':
                 why = 'not an on–off cycle'
-                s_pcts = {k: (None, why) for k in ('db', 'wb', 'flow', 'dtreturn')}
+                s_pcts = {k: (None, why) for k in ('db', 'wb', 'flow', 'dtreturn', 'tins', 'sflow')}
             row['s_db_pct'], row['s_reasons']['db'] = s_pcts['db']
             row['s_wb_pct'], row['s_reasons']['wb'] = s_pcts['wb']
             row['s_flow_pct'], row['s_reasons']['flow'] = s_pcts['flow']
             row['s_dtreturn_pct'], row['s_reasons']['dtreturn'] = s_pcts['dtreturn']
+            row['s_tins_pct'], row['s_reasons']['tins'] = s_pcts['tins']
+            row['s_sflow_pct'], row['s_reasons']['sflow'] = s_pcts['sflow']
 
             # Mean deviations. H stands on its own: a saved heating (or
             # ``on``) window carries the H means even when the row has no
@@ -15549,6 +16835,24 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
             if row['kind'] != 'on_off':
                 s_means = _mean_dev_na('S', 'not an on–off cycle')
             _apply_mean_devs(row, 'S', s_means)
+            # The stored equilibrium and evaluation spans, as they are: H's mean
+            # widths and applicability, and the operating-point means beside them.
+            for slot, iv in (('eq', 'EQ'), ('eval', 'EVAL')):
+                w_start, w_end = dt_windows[slot]
+                no_win = ('no equilibrium window is saved' if slot == 'eq'
+                          else GUIDELINE_EVAL_NO_WINDOW)
+                if _clean_interval_spans([(w_start, w_end)]):
+                    _apply_mean_devs(row, iv, _window_mean_devs(
+                        df_dev, df_full, [(w_start, w_end)], spec_h, parent,
+                        row['file_name'], MEAN_DEV_QUANTITIES[iv]))
+                else:
+                    _apply_mean_devs(row, iv, _mean_dev_na(iv, no_win))
+                op_vals, op_why = _guideline_window_op_means(df_full, w_start, w_end, parent)
+                if not _clean_interval_spans([(w_start, w_end)]):
+                    op_why = {m: no_win for m in op_why}
+                for m, val in op_vals.items():
+                    row[f'{slot}_{m}'] = val
+                row[f'{slot}_op_reasons'] = {m: str(op_why.get(m) or '') for m in op_vals}
             # Dry-bulb minus wet-bulb: H mean, S individual and S mean only.
             _apply_dbwb_scores(row, df_dev, parent, spec_h, spec_s)
 
@@ -15561,45 +16865,30 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
             row['pump_profile_scored'] = True
             # A thp_on / tfb_off row's DB / WB / outlet cells used its switch setpoints.
             row['hybrid_switch_scored'] = True
-            pump_profile = _entry_pump_profile(parent)
-            if ev is None:
-                row['delta_cop_reason'] = 'no evaluation window is saved'
-                continue
-            delta_cop = _interval_delta_cop(file_name, data_set, ev['start_time'],
-                                            ev['end_time'], interval_cfg, sheets,
-                                            profile=pump_profile)
-            row['eval_delta_cop'] = _guideline_num(delta_cop.get('value_pct'))
-            row['delta_cop_reason'] = delta_cop.get('reason') or ''
-            _apply_delta_cop_audit(row, delta_cop)
-            stf, etf = float(ev['start_time']), float(ev['end_time'])
-            # Recompute the evaluation four from scratch. The base row opened
-            # `eval_tsup` on the evaluation period's stored mean, which must not
-            # make the "sheet holds no values" fallback below think it found one.
-            for k in ('eval_tsup', 'eval_q', 'eval_p', 'eval_cop'):
-                row[k] = None
-            means = None
-            if df_sheet is not None:
-                means = _analysis_means_for_window(df_sheet, file_name, stf, etf, lab_corr_missing,
-                                                   profile=pump_profile)
-            if means is not None:
-                row['eval_tsup'] = _guideline_num(get_mean_supply_for_deviations(means))
-                row['eval_q'] = _guideline_num(get_mean_q_for_deviations(means))
-                row['eval_p'] = _guideline_num(get_mean_p_for_deviations(means))
-                row['eval_cop'] = _guideline_num(get_mean_cop_for_deviations(means))
+            if slide:
+                # Eval, or every evaluation cell empty with why there is none.
+                if row['eval_span_start'] is None:
+                    _guideline_eval_empty(row, parent, row['eval_span_reason']
+                                          or 'no step passed the ΔCOP limit')
+                    continue
+                stf, etf = row['eval_span_start'], row['eval_span_end']
+                dc_found = search['delta_cop'] or search['delta_cop_of'](stf, etf)
+                vals, why, extra = _guideline_span_block(block_ctx, parent, stf, etf, True,
+                                                         delta_cop=dc_found)
             else:
-                # Last resort: the stored series themselves. A sheet that already
-                # carries QCorrwBUH / lab-corrected Q and P still answers here.
-                stats = _period_stats_from_df(df_full, stf, etf)
-                row['eval_tsup'] = _guideline_num(stats.get('avg_ts_buh'))
-                row['eval_q'] = _guideline_num(stats.get('avg_q_corr_wbuh'))
-                row['eval_p'] = _guideline_num(stats.get('avg_p_corr_wbuh'))
-                row['eval_cop'] = _guideline_num(stats.get('avg_cop_corr_wbuh'))
-                if prep_reason and any(row[k] is None for k in ('eval_q', 'eval_p', 'eval_cop')):
-                    row['note'] = ("Evaluation Q/P/COP need the entry's own quantities: "
-                                   f'{prep_reason}.')
-            if all(row[k] is None for k in ('eval_tsup', 'eval_q', 'eval_p', 'eval_cop')):
-                row['eval_tsup'] = _guideline_num(ev.get('avg_ts_buh'))
-                row['note'] = 'Evaluation window stored, but the sheet holds no values in it.'
+                if ev is None:
+                    row['delta_cop_reason'] = 'no evaluation window is saved'
+                    continue
+                # Water-to-water and air-to-water cooling: the saved evaluation
+                # clock, and no ΔCOP. The base row opened `eval_tsup` on the
+                # period's stored mean; it comes back only when the sheet holds
+                # no value at all in the window.
+                vals, why, extra = _guideline_span_block(
+                    block_ctx, parent, float(ev['start_time']), float(ev['end_time']), False,
+                    tsup_fallback=ev.get('avg_ts_buh'))
+            _guideline_put_eval_block(row, vals, why, extra['delta_cop'])
+            if extra['note']:
+                row['note'] = extra['note']
 
 
 def _sheet_cache_key(file_name, data_set):
@@ -15868,6 +17157,15 @@ def _guideline_row_sets(entry, cache=None) -> dict:
         'dbwb': (_safe(_entry_dbwb_target, entry) or (None, ''))[0],
         'flow': _guideline_num(flow[1]),
         'flow_type': flow[0],
+        # Pressure-difference sets in bar: sink dp_set_bar (fixed flow only) and
+        # water-to-water source dp_source_set_bar (fixed source flow only).
+        'dp': _guideline_num((_safe(_entry_dp_set_bar, entry) or (None, ''))[0]),
+        'dps': _guideline_num((_safe(_entry_dp_source_set_bar, entry) or (None, ''))[0]),
+        # Source inlet set °C (10 °C), water-to-water heating rows only.
+        'tins': _guideline_num((_safe(_entry_source_inlet_set, entry) or (None, ''))[0]),
+        # Source flow set (m³/h or kg/s): water-to-water fixed source flow only.
+        **dict(zip(('sflow_type', 'sflow'),
+                   (_safe(_entry_source_flow_set, entry) or (None, None, ''))[:2])),
         'climate': climate,
         'application': application,
     }
@@ -16010,8 +17308,13 @@ def _guideline_window_rows(rowids=None) -> dict:
                 else:
                     n_scored += 1
             else:
-                _guideline_scores_missing(row, ev=ev)
+                # A sliding row's Eval cells are absent until scored: the saved
+                # evaluation's stored mean is not an Eval number.
+                _guideline_scores_missing(row, ev=None if row.get('delta_cop_walk') else ev)
                 n_missing += 1
+        if not row.get('delta_cop_walk'):
+            # Water-to-water and cooling: no Eval0 and no search, whatever the cache holds.
+            _guideline_eval0_not_slide(row)
         rows.append(row)
 
     with_clocks = sum(1 for r in rows if r['kind'] != 'unknown')
@@ -16043,14 +17346,22 @@ def _guideline_window_rows(rowids=None) -> dict:
         's_flow_pct_band': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'flow_instantaneous_pct'),
         's_dtreturn_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'dtreturn_k'),
         's_dbwb_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'db_minus_wb_k'),
+        # Individual flow width of H (also eq / Eval), sink and source flow alike.
+        'h_flow_pct_band': _interval_spec_half((interval_cfg.get('intervals') or {}).get('H'), 'flow_instantaneous_pct'),
+        # Source inlet temperature, individual ±K (H also used by eq / Eval).
+        'h_tins_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('H'), 'tin_source_k'),
+        's_tins_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'tin_source_k'),
         # The mean half-widths, so the headings can name the band the mean
         # columns were read against (H mean DB ±0.3 K, not the parent 0.6 K).
-        **{f'mean_{iv.lower()}_{"flow_pct" if q == "flow" else q + "_k"}':
+        **{f'mean_{iv.lower()}_{q + "_pct" if q in ("flow", "sflow", "dp", "dps") else q + "_k"}':
            _mean_dev_half((interval_cfg.get('intervals') or {}).get(iv), q)
            for iv in ('H', 'D', 'S') for q in MEAN_DEV_QUANTITIES[iv]},
         **{f'mean_{iv.lower()}_dbwb_k':
            _interval_spec_half((interval_cfg.get('intervals') or {}).get(iv), 'mean_db_minus_wb_k')
            for iv in ('H', 'S')},
+        # The evaluation's supply / mean water / capacity verdicts are coloured
+        # with the parent Deviations bands (permissible_deviations.json).
+        **{f'parent_{q}_band': band for q, band in _guideline_eval_parent_bands().items()},
     }
 
 
@@ -16137,6 +17448,9 @@ def api_guideline_windows():
             's_flow_pct_band': result.get('s_flow_pct_band'),
             's_dtreturn_k': result.get('s_dtreturn_k'),
             's_dbwb_k': result.get('s_dbwb_k'),
+            'h_flow_pct_band': result.get('h_flow_pct_band'),
+            'h_tins_k': result.get('h_tins_k'),
+            's_tins_k': result.get('s_tins_k'),
             # The mean half-widths, so the mean headings name their own band.
             **{k: v for k, v in result.items() if k.startswith('mean_')},
         })
@@ -16190,7 +17504,9 @@ def api_guideline_windows_export():
 def api_guideline_windows_delta_cop_trace():
     """The sliding ΔCOP figure of one row. Read-only; only the row's button calls it.
 
-    The saved clocks are checked in SQLite first, so a row with no trace
+    Air-to-water heating and hybrid rows only; a water-to-water or air-to-water
+    cooling row gets a reason and no trace. The window length is the row's
+    evaluation length. The saved clocks are checked in SQLite first, so a row with no trace
     (on–off, no equilibrium, no H, H too short) answers without opening a
     workbook. Otherwise the row's sheet is read once and every window reuses
     it. Nothing is written: no clock, no score cache row, no column.
@@ -16212,14 +17528,20 @@ def api_guideline_windows_delta_cop_trace():
         if entry is None:
             return jsonify({'success': False, 'message': f'no entry with rowid {rid}'})
 
-        lengths = _guideline_lengths()
+        # The walk length is this row's evaluation length (air-to-water heating
+        # and hybrid: the JSON 70 min), not one page-wide eval_min.
+        lengths = _guideline_lengths_for_row(dict(entry))
         periods = sorted(periods, key=lambda p: (float(p['start_time']), str(p['period_type'])))
         row, _ev, _dt, _wants = _guideline_row_base(dict(entry), periods, lengths)
         cfg = load_interval_deviations_config()
         base = {'success': True, 'rowid': rid, 'file_name': row['file_name'],
                 'data_set': row['data_set'], 'kind': row['kind'],
-                'eval_start': row['eval_start'], 'eval_end': row['eval_end']}
-        if row['kind'] == 'unknown':
+                'eval_start': row['eval_start'], 'eval_end': row['eval_end'],
+                'delta_cop_walk': bool(lengths['delta_cop'])}
+        if not lengths['delta_cop']:
+            # Water-to-water and air-to-water cooling: no walk is built.
+            no_trace = GUIDELINE_DELTA_COP_NO_WALK
+        elif row['kind'] == 'unknown':
             no_trace = 'no guideline clocks are saved'
         elif row['kind'] == 'on_off':
             no_trace = 'on–off cycle — no equilibrium, so no ΔCOP trace'
@@ -16902,12 +18224,25 @@ def _dtreturn_stats_from_df(df_full, stf: float, etf: float, max_sample: int = 5
 
 PERIOD_MEAN_METRICS = (
     'avg_t_db', 'avg_t_wb', 'avg_ts_buh', 'avg_q_corr_wbuh', 'avg_p_corr_wbuh',
-    'avg_cop_corr_wbuh', 'avg_volume_flow', 'avg_mass_flow',
+    'avg_cop_corr_wbuh', 'avg_volume_flow', 'avg_mass_flow', 'avg_dp_abs',
+    'avg_dp_source_abs', 'avg_t_in_source',
+    'avg_volume_flow_source', 'avg_mass_flow_source',
     'avg_t_mean_log', 't_mean_from_avgs',
 )
 # Bump when period mean-stat columns or computation change (triggers backfill).
 # 4: period Q / P / COP use the parent's stored profile for the pump correction.
-PERIOD_STATS_SCHEMA = 4
+# 5: avg_dp_abs, the mean of |Pressure difference|. The next period refresh
+# fills it. Existing Q / P / COP are recomputed by that same refresh. The
+# stored column is bar (import writes kPa x 0.01), so this mean is bar; only
+# its label once said Pa. avg_dp_source_abs is the same mean of
+# |Pressure difference_source|, bar. It was added without a schema bump: a
+# period stored before it keeps that cell empty until the period is saved again.
+# avg_t_in_source (mean T_in_source, °C, water-to-water source inlet) was added
+# the same way, without a schema bump: an older period keeps that cell empty
+# until the period is saved again. avg_volume_flow_source (m³/h) and
+# avg_mass_flow_source (kg/s), the means of volume flow_source and mass
+# flow_source (water-to-water source flow), were added the same way.
+PERIOD_STATS_SCHEMA = 5
 
 
 def _period_stats_stale_sql(alias: str = 'cp') -> str:
@@ -16937,10 +18272,26 @@ def _period_stats_from_df(df_full, stf: float, etf: float) -> dict:
         return out
     df = add_t_mean_log_column(df)
     for k in PERIOD_MEAN_METRICS:
+        if k in ('avg_dp_abs', 'avg_dp_source_abs', 'avg_t_in_source',
+                 'avg_volume_flow_source', 'avg_mass_flow_source'):
+            continue
         try:
             out[k] = compute_single_column_value(df, k)
         except Exception:
             out[k] = None
+    # Mean of |sample| in bar, sink and source. No unit conversion.
+    series = _dp_abs_series(df, DP_SINK_COLUMN)
+    out['avg_dp_abs'] = _series_mean(series) if series is not None else None
+    series = _dp_abs_series(df, DP_SOURCE_COLUMN)
+    out['avg_dp_source_abs'] = _series_mean(series) if series is not None else None
+    # Mean source inlet temperature, °C, only when the sheet has the column.
+    out['avg_t_in_source'] = (_series_mean(df[TIN_SOURCE_COLUMN])
+                              if TIN_SOURCE_COLUMN in df.columns else None)
+    # Mean source volume flow (m³/h) and mass flow (kg/s), only when the sheet
+    # has the column. Never the sink columns.
+    for k, col in (('avg_volume_flow_source', SFLOW_COLUMNS['volume']),
+                   ('avg_mass_flow_source', SFLOW_COLUMNS['mass'])):
+        out[k] = _series_mean(df[col]) if col in df.columns else None
     return out
 
 
@@ -17042,13 +18393,18 @@ def _insert_cycle_period_row(conn, rid, p, df_full, detection_method: str, buffe
         " dtreturn_n_valid, dtreturn_n_nan, dtreturn_sample, dtreturn_max_abs, dtreturn_max_signed, "
         " dtreturn_min, dtreturn_max, dtreturn_avg, dtreturn_p99_abs, "
         " avg_t_db, avg_t_wb, avg_ts_buh, avg_q_corr_wbuh, avg_p_corr_wbuh, avg_cop_corr_wbuh, "
-        " avg_volume_flow, avg_mass_flow, avg_t_mean_log, t_mean_from_avgs, period_stats_schema) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " avg_volume_flow, avg_mass_flow, avg_dp_abs, avg_dp_source_abs, avg_t_in_source, "
+        " avg_volume_flow_source, avg_mass_flow_source, "
+        " avg_t_mean_log, t_mean_from_avgs, "
+        " period_stats_schema) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             rid, p['period_type'], stf, etf, detection_method, int(buffer_s),
             n_valid, n_nan, json.dumps(sample), max_abs, max_signed, dt_min, dt_max, dt_avg, p99_abs,
             pst['avg_t_db'], pst['avg_t_wb'], pst['avg_ts_buh'], pst['avg_q_corr_wbuh'],
             pst['avg_p_corr_wbuh'], pst['avg_cop_corr_wbuh'], pst['avg_volume_flow'], pst['avg_mass_flow'],
+            pst.get('avg_dp_abs'), pst.get('avg_dp_source_abs'), pst.get('avg_t_in_source'),
+            pst.get('avg_volume_flow_source'), pst.get('avg_mass_flow_source'),
             pst.get('avg_t_mean_log'), pst.get('t_mean_from_avgs'),
             PERIOD_STATS_SCHEMA,
         ),
@@ -17065,11 +18421,16 @@ def _refresh_cycle_period_row_stats(conn, period_id: int, df_full, stf: float, e
         "UPDATE cycle_periods SET dtreturn_n_valid=?, dtreturn_n_nan=?, dtreturn_sample=?, "
         "dtreturn_max_abs=?, dtreturn_max_signed=?, dtreturn_min=?, dtreturn_max=?, dtreturn_avg=?, dtreturn_p99_abs=?, "
         "avg_t_db=?, avg_t_wb=?, avg_ts_buh=?, avg_q_corr_wbuh=?, avg_p_corr_wbuh=?, avg_cop_corr_wbuh=?, "
-        "avg_volume_flow=?, avg_mass_flow=?, avg_t_mean_log=?, t_mean_from_avgs=?, period_stats_schema=? WHERE id=?",
+        "avg_volume_flow=?, avg_mass_flow=?, avg_dp_abs=?, avg_dp_source_abs=?, avg_t_in_source=?, "
+        "avg_volume_flow_source=?, avg_mass_flow_source=?, "
+        "avg_t_mean_log=?, t_mean_from_avgs=?, "
+        "period_stats_schema=? WHERE id=?",
         (
             n_valid, n_nan, json.dumps(sample), max_abs, max_signed, dt_min, dt_max, dt_avg, p99_abs,
             pst['avg_t_db'], pst['avg_t_wb'], pst['avg_ts_buh'], pst['avg_q_corr_wbuh'],
             pst['avg_p_corr_wbuh'], pst['avg_cop_corr_wbuh'], pst['avg_volume_flow'], pst['avg_mass_flow'],
+            pst.get('avg_dp_abs'), pst.get('avg_dp_source_abs'), pst.get('avg_t_in_source'),
+            pst.get('avg_volume_flow_source'), pst.get('avg_mass_flow_source'),
             pst.get('avg_t_mean_log'), pst.get('t_mean_from_avgs'),
             PERIOD_STATS_SCHEMA,
             period_id,
@@ -18494,6 +19855,28 @@ def _interval_delta_cop(file_name, data_set, stf, etf, cfg, sheets, profile=None
     return out
 
 
+def _interval_walk_starts(eq_end, h_end, eval_s, step_s) -> list:
+    """Window starts of the walking ΔCOP figure, earliest first. Pure.
+
+    ``eq_end``, then every ``step_s`` while a full ``eval_s`` window still ends
+    at or before ``h_end``, plus ``h_end − eval_s`` when the step does not land
+    there. Empty when H holds no full window after the equilibrium end. The
+    trace and the evaluation-window proposal both step through this list.
+    """
+    eq_end, h_end = _guideline_num(eq_end), _guideline_num(h_end)
+    if eq_end is None or h_end is None or not eval_s or eval_s <= 0:
+        return []
+    if h_end - eq_end < eval_s:
+        return []
+    if not step_s or step_s <= 0:
+        return [eq_end]
+    n_steps = int(np.floor((h_end - eq_end - eval_s) / step_s + 1e-9))
+    starts = [eq_end + i * step_s for i in range(n_steps + 1)]
+    if h_end - eval_s - starts[-1] > 1e-6:
+        starts.append(h_end - eval_s)
+    return starts
+
+
 def _interval_delta_cop_trace(file_name, data_set, eq_end, h_end, cfg, lengths, sheets,
                               profile=None) -> dict:
     """ΔCOP of an ``eval_min`` window walking from the saved equilibrium end to the saved H end.
@@ -18522,15 +19905,12 @@ def _interval_delta_cop_trace(file_name, data_set, eq_end, h_end, cfg, lengths, 
     if h_end is None:
         out['reason'] = 'no heating window is saved'
         return out
-    if eval_s <= 0 or h_end - eq_end < eval_s:
+    starts = _interval_walk_starts(eq_end, h_end, eval_s, step_s)
+    if not starts:
         out['reason'] = (f"H ends before a full {lengths['eval_min']:g} min exist "
                          'after the equilibrium end')
         return out
 
-    n_steps = int(np.floor((h_end - eq_end - eval_s) / step_s + 1e-9))
-    starts = [eq_end + i * step_s for i in range(n_steps + 1)]
-    if h_end - eval_s - starts[-1] > 1e-6:
-        starts.append(h_end - eval_s)
     for start in starts:
         dc = _interval_delta_cop(file_name, data_set, start, start + eval_s, cfg, sheets,
                                  profile=profile)
@@ -18622,7 +20002,8 @@ def _interval_deviation_payload(entry, rowid, hp_id, periods, cfg, df_entry, she
     if kind == 'unknown':
         return None
 
-    lengths = _guideline_lengths()
+    # This row's eq / eval pair, for the "H is shorter than eq + eval" reason.
+    lengths = _guideline_lengths_for_row(entry)
     spans = _interval_pd_spans(periods, kind)
     file_name = entry.get('file_name')
     data_set = entry.get('data_set')
@@ -18667,7 +20048,15 @@ def _interval_deviation_payload(entry, rowid, hp_id, periods, cfg, df_entry, she
         payload['intervals'].append(row)
 
     eval_span = spans.get('evaluation')
-    if eval_span:
+    if eval_span and not lengths['delta_cop']:
+        # Water-to-water and air-to-water cooling: no evaluation ΔCOP.
+        payload['delta_cop'] = {
+            'value_pct': None, 'cop_first': None, 'cop_last': None,
+            'limit_pct': cfg['delta_cop_pct'], 'slice_min': cfg['delta_cop_slice_min'],
+            'first_window': None, 'last_window': None,
+            'reason': GUIDELINE_DELTA_COP_NOT_SCORED,
+        }
+    elif eval_span:
         payload['delta_cop'] = _interval_delta_cop(
             file_name, data_set, eval_span[0][0], eval_span[0][1], cfg, sheets,
             profile=_entry_pump_profile(entry))
@@ -19162,10 +20551,48 @@ PERIOD_STAT_DISPLAY_METRICS = (
     ('avg_cop_corr_wbuh', 'COPCorrwBUH'),
     ('avg_mass_flow', 'm_flow'),
     ('avg_volume_flow', 'v_flow'),
+    # Mean source flow, water-to-water only: m³/h and kg/s.
+    ('avg_volume_flow_source', 'v_flow source m³/h'),
+    ('avg_mass_flow_source', 'm_flow source kg/s'),
+    # Mean of |Pressure difference| per sample, bar (sink column), PERIOD_STATS_SCHEMA 5.
+    ('avg_dp_abs', '|Δp| bar'),
+    # The same on Pressure difference_source, bar. Water-to-water only.
+    ('avg_dp_source_abs', '|Δp| source bar'),
+    # Mean T_in_source, °C. Water-to-water heating only.
+    ('avg_t_in_source', 'T source inlet °C'),
     ('dtreturn_min', 'dT min'),
     ('dtreturn_avg', 'dT avg'),
     ('dtreturn_max', 'dT max'),
 )
+
+# Header hover for the columns whose label alone could be misread.
+PERIOD_STAT_DISPLAY_TITLES = {
+    'avg_dp_abs': ('mean |Δp| bar: sink pressure difference, sign removed, bar. '
+                   'The mean of the absolute value of each sample of the stored column '
+                   'Pressure difference. Not an absolute pressure.'),
+    'avg_dp_source_abs': ('mean |Δp| source bar: source pressure difference, sign removed, bar. '
+                          'The mean of the absolute value of each sample of the stored column '
+                          'Pressure difference_source. Water-to-water with a fixed source flow '
+                          'and dp_source_set_bar only; other rows leave it empty.'),
+    'avg_t_in_source': ('mean T source inlet °C: the mean of T_in_source, the liquid heat source '
+                        'inlet temperature (not the indoor return and not the source pressure). '
+                        'Coloured against the 10 °C source inlet set: H / On ±0.2 K, S / Off '
+                        '±0.5 K, D uncoloured. Water-to-water heating rows only; other rows '
+                        'leave it empty. A period saved before this column existed stays empty '
+                        'until it is saved again.'),
+    'avg_volume_flow_source': ('mean source volume flow m³/h: the mean of volume flow_source, the '
+                               'liquid heat source loop (not the sink flow). Coloured only when the '
+                               'source flow is fixed with a volume set (source_flow_set_value): '
+                               'H / On ±1 % of set, S / Off ±2.5 % of set, D uncoloured. '
+                               'Water-to-water rows only; other rows leave it empty. A period '
+                               'saved before this column existed stays empty until it is saved again.'),
+    'avg_mass_flow_source': ('mean source mass flow kg/s: the mean of mass flow_source, the '
+                             'liquid heat source loop (not the sink flow). Coloured only when the '
+                             'source flow is fixed with a mass set (source_flow_set_value): '
+                             'H / On ±1 % of set, S / Off ±2.5 % of set, D uncoloured. '
+                             'Water-to-water rows only; other rows leave it empty. A period '
+                             'saved before this column existed stays empty until it is saved again.'),
+}
 
 
 # --- Period Statistics: mean-band colour + batched period loading ---
@@ -19186,10 +20613,18 @@ PERIOD_STAT_OUT_BAND_CLASS = 'pstat-out-band'
 
 PERIOD_STAT_COLOUR_METRICS = {
     'H': {'avg_t_db': 'db', 'avg_t_wb': 'wb', 'dtreturn_avg': 'dtreturn',
-          'avg_volume_flow': 'flow', 'avg_mass_flow': 'flow'},
+          'avg_volume_flow': 'flow', 'avg_mass_flow': 'flow',
+          # Pressure difference on H / On only; D and S have no pressure cell.
+          'avg_dp_abs': 'dp', 'avg_dp_source_abs': 'dps',
+          # Source inlet temperature (water-to-water): H / On ±0.2 K, S / Off ±0.5 K.
+          'avg_t_in_source': 'tins',
+          # Source flow (water-to-water, fixed): H / On ±1 %, S / Off ±2.5 % of set.
+          'avg_volume_flow_source': 'sflow', 'avg_mass_flow_source': 'sflow'},
     'D': {'avg_t_db': 'db', 'avg_t_wb': 'wb'},
     'S': {'avg_t_db': 'db', 'avg_t_wb': 'wb',
-          'avg_volume_flow': 'flow', 'avg_mass_flow': 'flow'},
+          'avg_volume_flow': 'flow', 'avg_mass_flow': 'flow',
+          'avg_t_in_source': 'tins',
+          'avg_volume_flow_source': 'sflow', 'avg_mass_flow_source': 'sflow'},
     'parent': {'avg_ts_buh': 'tsup', 'avg_t_mean_log': 'tmean',
                'avg_q_corr_wbuh': 'q'},
 }
@@ -19202,11 +20637,16 @@ PERIOD_STAT_COLOUR_AGAINST = {
     'tmean': 'the Table 3 mean water temperature',
     'flow': 'the flow set',
     'q': 'Qset',
+    'dp': 'the pressure-difference set',
+    'dps': 'the source pressure-difference set',
+    'tins': 'the source inlet set',
+    'sflow': 'the source flow set',
 }
 
 PERIOD_STAT_COLOUR_UNITS = {
     'db': 'K', 'wb': 'K', 'dtreturn': 'K', 'tsup': 'K', 'tmean': 'K',
-    'flow': '% of set', 'q': '% of set',
+    'flow': '% of set', 'q': '% of set', 'dp': '% of set', 'dps': '% of set',
+    'tins': 'K', 'sflow': '% of set',
 }
 
 PERIOD_STAT_COLOUR_NO_SETPOINT = {
@@ -19216,13 +20656,19 @@ PERIOD_STAT_COLOUR_NO_SETPOINT = {
     'tmean': 'no Table 3 mean water temperature for this test condition',
     'flow': 'no flow set point is configured for this unit',
     'q': 'no Qset — Pdesign is not configured for this unit',
+    'dp': 'no pressure-difference set for this unit',
+    'dps': DP_NO_SOURCE_SET,
+    'tins': TIN_SOURCE_NOT_WATER_WATER,
+    'sflow': SFLOW_NO_SET,
 }
 
 PERIOD_STATS_PERIOD_COLUMNS = (
     "period_type, start_time, end_time, buffer_s, "
     "dtreturn_n_valid, dtreturn_min, dtreturn_max, dtreturn_avg, "
     "avg_t_db, avg_t_wb, avg_ts_buh, avg_q_corr_wbuh, avg_p_corr_wbuh, avg_cop_corr_wbuh, "
-    "avg_volume_flow, avg_mass_flow, avg_t_mean_log, t_mean_from_avgs"
+    "avg_volume_flow, avg_mass_flow, avg_dp_abs, avg_dp_source_abs, avg_t_in_source, "
+    "avg_volume_flow_source, avg_mass_flow_source, "
+    "avg_t_mean_log, t_mean_from_avgs"
 )
 
 PERIOD_STATS_PIVOT_TYPES = ('defrost', 'heating', 'off', 'on')
@@ -19283,9 +20729,9 @@ def _period_stat_colour_bands(interval_cfg=None, parent_cfg=None) -> dict:
 
     return {
         'H': {q: _mean_dev_half(ivs.get('H'), q)
-              for q in ('db', 'wb', 'dtreturn', 'flow')},
+              for q in ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins')},
         'D': {q: _mean_dev_half(ivs.get('D'), q) for q in ('db', 'wb')},
-        'S': {q: _mean_dev_half(ivs.get('S'), q) for q in ('db', 'wb', 'flow')},
+        'S': {q: _mean_dev_half(ivs.get('S'), q) for q in ('db', 'wb', 'flow', 'sflow', 'tins')},
         'parent': {'tsup': _parent_half('mean_tsup_k'),
                    'tmean': _parent_half('mean_tmean_k'),
                    'q': _parent_half('mean_q_band_pct')},
@@ -19351,6 +20797,25 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
         'flow_set_type': flow[0],
         'flow_set': flow[1],
         'variable_flow': variable_flow,
+        # Sink pressure-difference set in bar: dp_set_bar on a heating or hybrid
+        # row, dp_cooling_set_bar on a cooling row; or None with the reason:
+        # variable flow, no fixed cooling flow, or no set stored.
+        'dp_set': None,
+        'dp_reason': None,
+        # Source pressure-difference set in bar (dp_source_set_bar): water-to-water
+        # with a fixed source flow only, else None with the reason.
+        'dps_set': None,
+        'dps_reason': None,
+        # Source inlet set °C (10 °C): water-to-water heating rows only.
+        'tins': None,
+        'tins_reason': None,
+        # Source flow set (volume m³/h or mass kg/s): water-to-water with a fixed
+        # source flow only, heating and cooling alike. ``water_water`` says
+        # whether the two source flow means are shown at all.
+        'water_water': False,
+        'sflow_set': None,
+        'sflow_type': None,
+        'sflow_reason': None,
         # Why q_set is empty for a hybrid letter the load rule does not compare;
         # the capacity hover says this instead of the Pdesign sentence.
         'q_reason': None,
@@ -19358,6 +20823,16 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
     # Hybrid letter (not a switch point): capacity follows hybrid_load_outdoor at
     # the letter outdoor temperature, as on Deviations. Dry bulb, wet bulb,
     # outlet, mean water and flow stay on the letter. No method: today's Qset.
+    dp = _safe(_entry_dp_set_bar, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['dp'])
+    out['dp_set'], out['dp_reason'] = _guideline_num(dp[0]), (dp[1] or None)
+    dps = _safe(_entry_dp_source_set_bar, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['dps'])
+    out['dps_set'], out['dps_reason'] = _guideline_num(dps[0]), (dps[1] or None)
+    tins = _safe(_entry_source_inlet_set, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['tins'])
+    out['tins'], out['tins_reason'] = _guideline_num(tins[0]), (tins[1] or None)
+    sflow = _safe(_entry_source_flow_set, entry) or (None, None, SFLOW_NOT_WATER_WATER)
+    out['sflow_type'], out['sflow_set'] = sflow[0], _guideline_num(sflow[1])
+    out['sflow_reason'] = sflow[2] or None
+    out['water_water'] = sflow[2] != SFLOW_NOT_WATER_WATER
     letter_method = normalize_hybrid_method(entry.get('hybrid_method'))[0]
     if letter_method and not cooling and hybrid_switch_token(entry) is None:
         outdoor, why = hybrid_load_outdoor(letter_method, tc, db_set, None)
@@ -19427,6 +20902,17 @@ def _period_stat_set_label(quantity, setpoints) -> str:
     if quantity == 'q':
         value = _guideline_num(sp.get('q_set'))
         return '' if value is None else 'Qset %.2f kW' % value
+    if quantity in ('dp', 'dps'):
+        value = _guideline_num(sp.get(quantity + '_set'))
+        return '' if value is None else 'set %g bar' % value
+    if quantity == 'tins':
+        value = _guideline_num(sp.get('tins'))
+        return '' if value is None else 'source inlet set %g °C' % value
+    if quantity == 'sflow':
+        value = _guideline_num(sp.get('sflow_set'))
+        if value is None:
+            return ''
+        return 'source flow set %g %s' % (value, SFLOW_UNITS.get(sp.get('sflow_type'), ''))
     value = _guideline_num(sp.get(quantity))
     return '' if value is None else 'set %g °C' % value
 
@@ -19470,6 +20956,29 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
             return ('', PERIOD_STAT_COLOUR_NO_SETPOINT['flow'])
         if flow_type != ('volume' if metric_key == 'avg_volume_flow' else 'mass'):
             return ('', f'the configured flow set is {flow_type} flow')
+    if quantity in ('dp', 'dps') and _guideline_num(sp.get(quantity + '_set')) is None:
+        # Sink: fixed flow with a stored dp_set_bar. Source: water-to-water fixed
+        # source flow with a stored dp_source_set_bar. Otherwise plain with the
+        # reason; a source cell with no mean (no such column) stays empty.
+        if quantity == 'dps' and _guideline_num(value) is None:
+            return ('', '')
+        return ('', sp.get(quantity + '_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT[quantity])
+    if quantity == 'sflow':
+        # Water-to-water only; the means are blanked on every other row. Fixed
+        # source flow with a set only, and only the column whose type matches
+        # source_flow_type. Otherwise the number stays, plain, with the reason.
+        if _guideline_num(value) is None or not sp.get('water_water'):
+            return ('', '')
+        if sp.get('sflow_reason') or _guideline_num(sp.get('sflow_set')) is None:
+            return ('', sp.get('sflow_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['sflow'])
+        col_type = 'volume' if metric_key == 'avg_volume_flow_source' else 'mass'
+        if sp.get('sflow_type') != col_type:
+            return ('', f"the configured source flow set is {sp.get('sflow_type')} flow")
+    if quantity == 'tins' and _guideline_num(sp.get('tins')) is None:
+        # Water-to-water heating only; every other row shows the cell empty.
+        if _guideline_num(value) is None:
+            return ('', '')
+        return ('', sp.get('tins_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT['tins'])
     if quantity == 'tmean' and not sp.get('variable_flow'):
         # Fixed-flow tests sit above the Table 3 mean at part load by physics;
         # they are judged on Tsup instead (same rule as the parent Deviations).
@@ -19482,6 +20991,14 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
     if quantity == 'dtreturn':
         # dTreturn = T_return_emu − T_return_calc is already a deviation.
         dev = val
+    elif quantity in ('dp', 'dps'):
+        # Mean of |pressure difference| in bar against the set in bar, % of set.
+        ref = _guideline_num(sp.get(quantity + '_set'))
+        dev = 100.0 * (val - ref) / ref
+    elif quantity == 'sflow':
+        # Mean source flow against source_flow_set_value, % of set.
+        ref = _guideline_num(sp.get('sflow_set'))
+        dev = 100.0 * (val - ref) / ref
     elif quantity in ('flow', 'q'):
         ref = _guideline_num(sp.get('flow_set') if quantity == 'flow' else sp.get('q_set'))
         if ref is None or ref == 0:
@@ -19613,7 +21130,8 @@ def _period_stat_columns(cycle_kind: str, rows: list) -> list:
         split = _period_stat_is_split_group(pref)
         for mk, mlbl in PERIOD_STAT_DISPLAY_METRICS:
             cols.append({'key': f'{pref}_{mk}', 'label': f'{pref} {mlbl}',
-                         'group': pref, 'split': split})
+                         'group': pref, 'split': split,
+                         'title': PERIOD_STAT_DISPLAY_TITLES.get(mk, '')})
     return cols
 
 def _load_period_statistics_rows(cycle_kind: str) -> list:
@@ -19719,12 +21237,27 @@ def _load_period_statistics_rows(cycle_kind: str) -> list:
                 'n_periods': len(periods),
                 'display_order': e.get('display_order') or rid,
             }
+            setpoints = _period_stat_setpoints(e, conn, setpoint_cache)
+            if setpoints.get('dps_set') is None:
+                # The source mean is shown only on a water-to-water fixed-source
+                # row with dp_source_set_bar; every other row leaves it empty.
+                for k in [k for k in pivot if str(k).endswith('_avg_dp_source_abs')]:
+                    pivot[k] = None
+            if setpoints.get('tins') is None:
+                # The source inlet mean is shown only on a water-to-water heating
+                # row (the 10 °C set); every other row leaves it empty.
+                for k in [k for k in pivot if str(k).endswith('_avg_t_in_source')]:
+                    pivot[k] = None
+            if not setpoints.get('water_water'):
+                # Both source flow means are shown only on a water-to-water row.
+                for k in [k for k in pivot
+                          if str(k).endswith(('_avg_volume_flow_source', '_avg_mass_flow_source'))]:
+                    pivot[k] = None
             row.update(pivot)
             # The colour rides beside the numbers, never instead of them: the
             # cell still prints the mean, and a cell the map does not touch
             # gets no entry here at all.
-            row['colours'] = _period_stat_row_colours(
-                pivot, _period_stat_setpoints(e, conn, setpoint_cache), colour_bands)
+            row['colours'] = _period_stat_row_colours(pivot, setpoints, colour_bands)
             out.append(row)
         return out
     finally:
@@ -21170,13 +22703,17 @@ def _load_results_entry(file_name, data_set, start_time, end_time, rowid=None):
 
 
 # Cycle Extract / Deviations Tsup plot: same layer colours as cycle_extract.html PERIOD_STYLE.
-_GUIDELINE_LAYER_Z = {'ds': 0, 'h': 1, 'eq': 2, 'eval': 3}
+_GUIDELINE_LAYER_Z = {'ds': 0, 'h': 1, 'eq': 2, 'eval': 3, 'eval_found': 4}
 _GUIDELINE_LAYER_STYLE = {
     'ds':   {'facecolor': '#dc3545', 'alpha': 0.12, 'label': 'D / S'},
     'h':    {'facecolor': '#28a745', 'alpha': 0.10, 'label': 'H'},
     'eq':   {'facecolor': '#6f42c1', 'alpha': 0.14, 'label': 'Equilibrium'},
     'eval': {'facecolor': '#17a2b8', 'alpha': 0.16, 'label': 'Evaluation'},
+    # Not a saved clock: the stored Eval span of a sliding row (score cache only).
+    'eval_found': {'facecolor': '#fd7e14', 'alpha': 0.22, 'label': 'Eval'},
 }
+# On a sliding row (air-to-water heating, hybrid) the saved evaluation shade is Eval0.
+GUIDELINE_EVAL0_SHADE_LABEL = 'Eval0 (saved evaluation)'
 
 
 def _guideline_layer_of_period(ptype):
@@ -21250,6 +22787,66 @@ def _saved_guideline_periods(entry):
 def _saved_guideline_clock_spans(entry):
     """Saved guideline periods of this parent as shading spans."""
     return _guideline_clock_spans_from_periods(_saved_guideline_periods(entry))
+
+
+def _stored_eval_span(entry):
+    """``(start, end)`` of this parent's stored Eval, or None. Score cache only.
+
+    Read from ``guideline_window_scores`` and only from a payload whose
+    fingerprint still matches the saved clocks (cache version included). A
+    miss, an older payload or a row with no Eval is None. No workbook is opened
+    and nothing is recomputed.
+    """
+    rid = (entry or {}).get('rowid')
+    if rid is None:
+        return None
+    try:
+        rid = int(rid)
+        buffer_s = _guideline_buffer_s()
+        conn = get_db_connection()
+        try:
+            periods = _guideline_periods_by_rowid(conn, [rid], buffer_s).get(rid, [])
+            hit = _load_guideline_scores(conn, [rid]).get(rid)
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    if not periods or not hit or hit[0] != _guideline_score_fingerprint(periods, buffer_s):
+        return None
+    start = _guideline_num(hit[1].get('eval_span_start'))
+    end = _guideline_num(hit[1].get('eval_span_end'))
+    if start is None or end is None or end <= start:
+        return None
+    return (start, end)
+
+
+def _deviation_clock_spans(entry, periods):
+    """Saved clocks as shading spans, plus the stored Eval of a sliding row.
+
+    The saved clocks are shaded as always. On an air-to-water heating or hybrid
+    row the saved evaluation is labelled Eval0, and a stored Eval span from the
+    score cache is one more span in its own colour. A cache miss shades the
+    saved clocks only.
+    """
+    spans = _guideline_clock_spans_from_periods(periods)
+    if not spans:
+        return spans
+    try:
+        slides = bool(_guideline_lengths_for_row(entry or {})['delta_cop'])
+    except Exception:
+        slides = False
+    if not slides:
+        return spans
+    for sp in spans:
+        if sp['layer'] == 'eval':
+            sp['label'] = GUIDELINE_EVAL0_SHADE_LABEL
+    found = _stored_eval_span(entry)
+    if found is not None:
+        style = _GUIDELINE_LAYER_STYLE['eval_found']
+        spans.append({'layer': 'eval_found', 'start': found[0], 'end': found[1],
+                      'facecolor': style['facecolor'], 'alpha': style['alpha'],
+                      'label': style['label']})
+    return spans
 
 
 def _shade_guideline_clock_spans(ax, spans):
@@ -21734,7 +23331,7 @@ def plot_deviation():
             entry['profile_id'] = data.get('profile_id')
         hp_id = entry.get('hp_id')
         periods = _saved_guideline_periods(entry)
-        clock_spans = _guideline_clock_spans_from_periods(periods)
+        clock_spans = _deviation_clock_spans(entry, periods)
         band_mode = 'interval' if clock_spans else 'parent'
         # Clip the steps to the stored parent window when the row was found by
         # rowid: the request may carry the wrong start/end.
@@ -21933,7 +23530,7 @@ def plot_flow_deviation():
             return jsonify({'success': False, 'message': 'Could not load time series data for this entry. The Excel file may use a different sheet or time range than expected.'})
 
         periods = _saved_guideline_periods(entry)
-        clock_spans = _guideline_clock_spans_from_periods(periods)
+        clock_spans = _deviation_clock_spans(entry, periods)
         parent_start = _guideline_num(entry.get('start_time'))
         parent_end = _guideline_num(entry.get('end_time'))
         if parent_start is None:
@@ -24094,6 +25691,37 @@ def api_profiles_save():
                 num = None
             if num is None or not np.isfinite(num):
                 return jsonify({'success': False, 'message': f'{key} must be a number in °C or empty'})
+            data[key] = num
+        # Pressure-difference sets in bar, the unit of the stored columns
+        # Pressure difference (sink) and Pressure difference_source. Stored as
+        # typed, never scaled. A positive number is stored as a float; an empty
+        # field removes the key; zero, negative or text is refused. The source set
+        # belongs to a water-to-water profile only. The cooling sink set is typed
+        # only with a fixed cooling flow; any other cooling mode removes it.
+        # Retired keys are dropped by save_profile. This is never results.dpfix.
+        is_ww = str(data.get('unit_type') or '').strip() == 'water_water'
+        if 'cooling_flow_mode' in data and data.get('cooling_flow_mode') != 'fixed':
+            data[unit_config.DP_COOLING_SET_KEY] = ''
+        for key in (unit_config.DP_SET_KEY, unit_config.DP_COOLING_SET_KEY,
+                    unit_config.DP_SOURCE_SET_KEY):
+            if key not in data:
+                continue
+            if key == unit_config.DP_SOURCE_SET_KEY and not is_ww:
+                data.pop(key)
+                continue
+            raw = data[key]
+            text = '' if raw is None else str(raw).strip()
+            if text == '':
+                data.pop(key)
+                pump_clear.append(key)
+                continue
+            try:
+                num = float(text)
+            except (TypeError, ValueError):
+                num = None
+            if num is None or not np.isfinite(num) or num <= 0:
+                return jsonify({'success': False,
+                                'message': f'{key} must be a positive pressure difference in bar or empty'})
             data[key] = num
         if isinstance(data.get('filename_patterns'), str):
             data['filename_patterns'] = [p.strip() for p in data['filename_patterns'].split(',') if p.strip()]

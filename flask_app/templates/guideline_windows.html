@@ -76,6 +76,9 @@
      is a server-side post of the loaded rows, so it keeps every column. */
   #gwTable.gw-hide-mean th.gw-mean-dev,
   #gwTable.gw-hide-mean td.gw-mean-dev { display: none; }
+  /* The Eval0 group behind its own display-only checkbox, same pattern. */
+  #gwTable.gw-hide-eval0 th.gw-eval0,
+  #gwTable.gw-hide-eval0 td.gw-eval0 { display: none; }
   #gwTable td.gw-num { text-align: right; font-variant-numeric: tabular-nums; }
   #gwTable td.gw-note { white-space: normal; min-width: 220px; color: #6c757d; }
   .gw-kind { font-weight: 600; }
@@ -99,9 +102,12 @@
     D / S, H, equilibrium and evaluation times beside the entry's means and the same means on the
     evaluation window.
     The score columns are the <strong>%</strong> of samples outside the draft individual bands,
-    <strong>eval &Delta;COP</strong>, and &mdash; behind <strong>Show mean deviations</strong> &mdash;
+    <strong>Eval &Delta;COP</strong>, and &mdash; behind <strong>Show mean deviations</strong> &mdash;
     the <strong>mean deviations</strong> against the draft mean bands (a different quantity).
     Unsaved proposals do not appear here &mdash; save them on Cycle Extract first.
+    On an air-to-water heating or hybrid row the evaluation cells are read on <strong>Eval</strong>, the
+    first step after the equilibrium end whose &Delta;COP is not below the limit, and
+    <strong>Eval0</strong> shows the same cells on the first evaluation length after equilibrium (it starts when equilibrium ends and does not contain the equilibrium period). Neither is written as a clock.
   </p>
   <button type="button" class="btn btn-sm btn-primary" id="gwLoadSelectedBtn" onclick="gwLoadSelected()"
           {% if not preselected_rowids %}style="display:none;"{% endif %}>
@@ -158,6 +164,14 @@
                title="H / D / S mean deviation: one arithmetic mean per interval against its setpoint, a different quantity from the individual % beside them. Display only - the columns are still loaded and the CSV keeps them.">Show mean deviations</label>
       </div>
     </div>
+    <div class="gw-filter">
+      <label>&nbsp;</label>
+      <div class="custom-control custom-checkbox">
+        <input type="checkbox" class="custom-control-input" id="gwShowEval0">
+        <label class="custom-control-label" for="gwShowEval0"
+               title="Eval0, the first evaluation length after equilibrium. Eval0 starts when equilibrium ends and lasts the evaluation length. It does not contain the equilibrium period. Untick to hide the group. Display only - the columns are still loaded and the CSV keeps them.">Show Eval0</label>
+      </div>
+    </div>
   </div>
 
   <div class="gw-status" id="gwStatus">
@@ -177,20 +191,25 @@
         <th colspan="8">D / S spans</th>
         <th colspan="6">H, equilibrium, evaluation</th>
         <th colspan="4">Entry means</th>
-        <th colspan="4">Evaluation window means</th>
+        <th colspan="16" id="gwEvalMeansGroup">Eval means</th>
+        <th colspan="4" id="gwEvalParentGroup">Eval vs parent bands (K / % of Qset / % of cooling load)</th>
+        <th colspan="21" class="gw-eval0" id="gwEval0Group" title="Eval0 starts when equilibrium ends and lasts the evaluation length. It does not contain the equilibrium period.">Eval0, the first evaluation length after equilibrium</th>
+        <th colspan="11" id="gwEqOpGroup">Equilibrium window operating means</th>
         <!-- The pieces a spreadsheet combines. Pelec split of this page, not the
              Period Statistics D1 / D2 (those are the two stored defrost spans). -->
         <th colspan="5" title="The buffer immediately before H. Opens in the defrost: Pelec → Pelec + buffer. Opens after a defrost: start → start + buffer. Not Period Statistics D1.">D1 = buffer before H (Pelec split)</th>
         <th colspan="5" title="The defrost body. Opens in the defrost: start → Pelec. Opens after a defrost: Pelec → end. A later defrost in the same row is not this D2. Not Period Statistics D2.">D2 = defrost body (Pelec split)</th>
         <th colspan="5">Equilibrium window</th>
         <th colspan="5">H window</th>
-        <th colspan="12" id="gwIntervalGroup">H / eq / eval individual % (Interval H)</th>
+        <th colspan="24" id="gwIntervalGroup">H / eq / Eval individual % (Interval H)</th>
         <th colspan="2" id="gwDGroup">D individual %</th>
-        <th colspan="5" id="gwSGroup">S individual %</th>
-        <th colspan="5" class="gw-mean-dev" id="gwHMeanGroup">H mean deviation (K / % of set)</th>
+        <th colspan="7" id="gwSGroup">S individual %</th>
+        <th colspan="9" class="gw-mean-dev" id="gwHMeanGroup">H mean deviation (K / % of set)</th>
         <th colspan="2" class="gw-mean-dev" id="gwDMeanGroup">D mean deviation (K)</th>
-        <th colspan="4" class="gw-mean-dev" id="gwSMeanGroup">S mean deviation (K / % of set)</th>
-        <th rowspan="2" id="gwHdrDcop">eval ΔCOP %</th>
+        <th colspan="6" class="gw-mean-dev" id="gwSMeanGroup">S mean deviation (K / % of set)</th>
+        <th colspan="8" class="gw-mean-dev" id="gwEqMeanGroup">eq mean deviation (K / % of set)</th>
+        <th colspan="8" class="gw-mean-dev" id="gwEvalMeanGroup">Eval mean deviation (K / % of set)</th>
+        <th rowspan="2" id="gwHdrDcop">Eval ΔCOP %</th>
         <th rowspan="2">Note</th>
       </tr>
       <tr class="gw-cols">
@@ -201,27 +220,78 @@
         <th>S1 start</th><th>S1 end</th><th>S2 start</th><th>S2 end</th>
         <th>H start</th><th>H end</th><th>eq start</th><th>eq end</th><th>eval start</th><th>eval end</th>
         <th>Tsup °C</th><th>Q kW</th><th>P kW</th><th>COP</th>
-        <th>Tsup °C</th><th>Q kW</th><th>P kW</th><th>COP</th>
+        <th>Eval Tsup °C</th><th>Eval Q kW</th><th id="gwHdrEvalQc">Eval Qc kW</th><th>Eval P kW</th><th>Eval COP</th>
+        <th>Eval DB °C</th><th>Eval WB °C</th><th>Eval dTreturn K</th><th>Eval Tmean °C</th>
+        <th>Eval V̇ m³/h</th><th>Eval ṁ kg/s</th>
+        <th id="gwHdrEvalSVfl">Eval source V̇ m³/h</th><th id="gwHdrEvalSMfl">Eval source ṁ kg/s</th>
+        <th id="gwHdrEvalDpAbs">Eval mean |Δp| bar</th>
+        <th id="gwHdrEvalDpsAbs">Eval mean |Δp| source bar</th>
+        <th id="gwHdrEvalTinsAbs">Eval mean source inlet °C</th>
+        <th id="gwHdrEvalTsupDev">Eval Tsup K</th><th id="gwHdrEvalTmeanDev">Eval Tmean K</th>
+        <th id="gwHdrEvalQDev">Eval Q % of Qset</th>
+        <th id="gwHdrEvalQcDev">Eval Qc % of load</th>
+        <th class="gw-eval0">Eval0 Tsup °C</th><th class="gw-eval0">Eval0 Q kW</th>
+        <th class="gw-eval0">Eval0 Qc kW</th><th class="gw-eval0">Eval0 P kW</th><th class="gw-eval0">Eval0 COP</th>
+        <th class="gw-eval0">Eval0 DB °C</th><th class="gw-eval0">Eval0 WB °C</th>
+        <th class="gw-eval0">Eval0 dTreturn K</th><th class="gw-eval0">Eval0 Tmean °C</th>
+        <th class="gw-eval0">Eval0 V̇ m³/h</th><th class="gw-eval0">Eval0 ṁ kg/s</th>
+        <th class="gw-eval0" id="gwHdrEval0SVfl">Eval0 source V̇ m³/h</th>
+        <th class="gw-eval0" id="gwHdrEval0SMfl">Eval0 source ṁ kg/s</th>
+        <th class="gw-eval0" id="gwHdrEval0DpAbs">Eval0 mean |Δp| bar</th>
+        <th class="gw-eval0" id="gwHdrEval0DpsAbs">Eval0 mean |Δp| source bar</th>
+        <th class="gw-eval0" id="gwHdrEval0TinsAbs">Eval0 mean source inlet °C</th>
+        <th class="gw-eval0">Eval0 Tsup K</th><th class="gw-eval0">Eval0 Tmean K</th>
+        <th class="gw-eval0">Eval0 Q % of Qset</th><th class="gw-eval0">Eval0 Qc % of load</th>
+        <th class="gw-eval0" id="gwHdrEval0Dcop">Eval0 ΔCOP %</th>
+        <th>eq DB °C</th><th>eq WB °C</th><th>eq dTreturn K</th><th>eq Tmean °C</th>
+        <th>eq V̇ m³/h</th><th>eq ṁ kg/s</th>
+        <th id="gwHdrEqSVfl">eq source V̇ m³/h</th><th id="gwHdrEqSMfl">eq source ṁ kg/s</th>
+        <th id="gwHdrEqDpAbs">eq mean |Δp| bar</th>
+        <th id="gwHdrEqDpsAbs">eq mean |Δp| source bar</th>
+        <th id="gwHdrEqTinsAbs">eq mean source inlet °C</th>
         <th>D1pre s</th><th>D1pre Tsup °C</th><th>D1pre Q kW</th><th>D1pre P kW</th><th>D1pre COP</th>
         <th>D2body s</th><th>D2body Tsup °C</th><th>D2body Q kW</th><th>D2body P kW</th><th>D2body COP</th>
         <th>eq s</th><th>eq Tsup °C</th><th>eq Q kW</th><th>eq P kW</th><th>eq COP</th>
         <th>H s</th><th>H Tsup °C</th><th>H Q kW</th><th>H P kW</th><th>H COP</th>
-        <th id="gwHdrHDb">H DB %</th><th id="gwHdrEqDb">eq DB %</th><th id="gwHdrEvalDb">eval DB %</th>
-        <th id="gwHdrHWb">H WB %</th><th id="gwHdrEqWb">eq WB %</th><th id="gwHdrEvalWb">eval WB %</th>
-        <th id="gwHdrHFl">H flow %</th><th id="gwHdrEqFl">eq flow %</th><th id="gwHdrEvalFl">eval flow %</th>
-        <th id="gwHdrHDt">H dTreturn %</th><th id="gwHdrEqDt">eq dTreturn %</th><th id="gwHdrEvalDt">eval dTreturn %</th>
+        <th id="gwHdrHDb">H DB %</th><th id="gwHdrEqDb">eq DB %</th><th id="gwHdrEvalDb">Eval DB %</th>
+        <th id="gwHdrHWb">H WB %</th><th id="gwHdrEqWb">eq WB %</th><th id="gwHdrEvalWb">Eval WB %</th>
+        <th id="gwHdrHFl">H flow %</th><th id="gwHdrEqFl">eq flow %</th><th id="gwHdrEvalFl">Eval flow %</th>
+        <th id="gwHdrHSfl">H source flow %</th><th id="gwHdrEqSfl">eq source flow %</th><th id="gwHdrEvalSfl">Eval source flow %</th>
+        <th id="gwHdrHDp">H |Δp| %</th><th id="gwHdrEqDp">eq |Δp| %</th><th id="gwHdrEvalDp">Eval |Δp| %</th>
+        <th id="gwHdrHDps">H |Δp| source %</th><th id="gwHdrEqDps">eq |Δp| source %</th><th id="gwHdrEvalDps">Eval |Δp| source %</th>
+        <th id="gwHdrHTins">H source inlet ±K %</th><th id="gwHdrEqTins">eq source inlet ±K %</th><th id="gwHdrEvalTins">Eval source inlet ±K %</th>
+        <th id="gwHdrHDt">H dTreturn %</th><th id="gwHdrEqDt">eq dTreturn %</th><th id="gwHdrEvalDt">Eval dTreturn %</th>
         <th id="gwHdrDDb">D DB %</th><th id="gwHdrDDt">D dTreturn %</th>
         <th id="gwHdrSDb">S DB %</th><th id="gwHdrSWb">S WB %</th>
-        <th id="gwHdrSFl">S flow %</th><th id="gwHdrSDt">S dTreturn %</th>
+        <th id="gwHdrSFl">S flow %</th><th id="gwHdrSSfl">S source flow %</th><th id="gwHdrSDt">S dTreturn %</th>
+        <th id="gwHdrSTins">S source inlet ±K %</th>
         <th id="gwHdrSDbWb">S DB−WB %</th>
         <th class="gw-mean-dev" id="gwHdrHMeanDb">H mean DB K</th><th class="gw-mean-dev" id="gwHdrHMeanWb">H mean WB K</th>
         <th class="gw-mean-dev" id="gwHdrHMeanDt">H mean dTreturn K</th>
         <th class="gw-mean-dev" id="gwHdrHMeanFl">H mean flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrHMeanSfl">H mean source flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrHMeanDp">H mean |Δp| % of set</th>
+        <th class="gw-mean-dev" id="gwHdrHMeanDps">H mean |Δp| source % of set</th>
+        <th class="gw-mean-dev" id="gwHdrHMeanTins">H mean source inlet K</th>
         <th class="gw-mean-dev" id="gwHdrHMeanDbWb">H mean DB−WB K</th>
         <th class="gw-mean-dev" id="gwHdrDMeanDb">D mean DB K</th><th class="gw-mean-dev" id="gwHdrDMeanWb">D mean WB K</th>
         <th class="gw-mean-dev" id="gwHdrSMeanDb">S mean DB K</th><th class="gw-mean-dev" id="gwHdrSMeanWb">S mean WB K</th>
         <th class="gw-mean-dev" id="gwHdrSMeanFl">S mean flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrSMeanSfl">S mean source flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrSMeanTins">S mean source inlet K</th>
         <th class="gw-mean-dev" id="gwHdrSMeanDbWb">S mean DB−WB K</th>
+        <th class="gw-mean-dev">eq mean DB K</th><th class="gw-mean-dev">eq mean WB K</th>
+        <th class="gw-mean-dev">eq mean dTreturn K</th><th class="gw-mean-dev">eq mean flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEqMeanSfl">eq mean source flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEqMeanDp">eq mean |Δp| % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEqMeanDps">eq mean |Δp| source % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEqMeanTins">eq mean source inlet K</th>
+        <th class="gw-mean-dev">Eval mean DB K</th><th class="gw-mean-dev">Eval mean WB K</th>
+        <th class="gw-mean-dev">Eval mean dTreturn K</th><th class="gw-mean-dev">Eval mean flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEvalMeanSfl">Eval mean source flow % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEvalMeanDp">Eval mean |Δp| % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEvalMeanDps">Eval mean |Δp| source % of set</th>
+        <th class="gw-mean-dev" id="gwHdrEvalMeanTins">Eval mean source inlet K</th>
       </tr>
     </thead>
     <tbody id="gwBody"></tbody>
@@ -289,8 +359,12 @@
                   mean_h_dtreturn_k: 0.3, mean_h_flow_pct: 1,
                   mean_d_db_k: 1.5, mean_d_wb_k: 1,
                   mean_s_db_k: 0.6, mean_s_wb_k: 0.6, mean_s_flow_pct: 2.5,
+                  // Source flow (water-to-water): the same flow widths as the sink.
+                  h_flow_pct_band: 2.5, mean_h_sflow_pct: 1, mean_s_sflow_pct: 2.5,
                   // Dry-bulb minus wet-bulb around its 1 K target.
-                  s_dbwb_k: 0.6, mean_h_dbwb_k: 0.6, mean_s_dbwb_k: 0.6 };
+                  s_dbwb_k: 0.6, mean_h_dbwb_k: 0.6, mean_s_dbwb_k: 0.6,
+                  // Parent Deviations bands, for the evaluation's three verdicts.
+                  parent_tsup_band: 0.5, parent_tmean_band: 0.5, parent_q_band: 5 };
 
   function gwStatus(text) { document.getElementById('gwStatus').textContent = text; }
 
@@ -365,7 +439,7 @@
     var tail = gwDeltaMeaning();
     if (!r || r.delta_cop_first == null || r.delta_cop_last == null) {
       return 'First ' + slice + ' min against last ' + slice
-        + ' min of the saved evaluation window — ' + tail
+        + ' min of Eval — ' + tail
         + ' (save the clocks or use Compute missing scores to store the two slice COPs)';
     }
     function win(a, b) {
@@ -395,7 +469,7 @@
     b.type = 'button';
     b.className = 'btn btn-outline-secondary btn-sm gw-trace-btn';
     b.textContent = '↗';
-    b.title = 'ΔCOP of a sliding ' + (_gwMeta.eval_min || 70)
+    b.title = 'ΔCOP of a sliding ' + (r.eval_min || _gwMeta.eval_min || 70)
       + '-min window, from the saved equilibrium end to the saved H end';
     b.onclick = function (ev) { ev.stopPropagation(); gwOpenTrace(r); };
     return b;
@@ -416,8 +490,8 @@
     return _gwPlotly;
   }
 
-  /** One click: one request, which reads the row's sheet once. The cell is
-   *  never changed from here — it stays the saved evaluation window. */
+  /** One click: one request, which reads the row's sheet once. Nothing is
+   *  stored from here: no clock, no score. */
   async function gwOpenTrace(r) {
     var msg = document.getElementById('gwTraceMsg');
     var plot = document.getElementById('gwTracePlot');
@@ -457,9 +531,11 @@
       + d.step_min + ' min stay fixed, its last ' + d.step_min + ' min end at the point, from two slices to the H end. '
       + 'At ' + d.eval_min + ' min it equals the first ' + d.eval_min + '-min point; after that the '
       + d.eval_min + '-min window moves its first slice forward and the growing one does not. '
-      + 'The eval ΔCOP cell stays the saved evaluation window: ' + cell + '.';
-    if (r.eval_start != null && Math.abs(Number(r.eval_start) - eqEnd) > 0.5) {
-      note += ' The saved evaluation does not start at the equilibrium end, so the first point is not the cell.';
+      + 'The Eval ΔCOP cell is the first black point not below −' + limit + ' %: ' + cell + '.';
+    if (r.eval_span_start != null) {
+      note += ' Eval = ' + gwSeconds(r.eval_span_start) + '–' + gwSeconds(r.eval_span_end) + ' s; Eval0 is the first point.';
+    } else if (r.eval_span_reason) {
+      note += ' No Eval: ' + r.eval_span_reason + '.';
     }
     msg.textContent = note;
     var Plotly;
@@ -554,6 +630,19 @@
       slice = ' (' + (r.test_cond ? r.test_cond + ' · ' : '')
               + s.climate + ' / ' + s.application + ')';
     }
+    if (quantity === 'tins') {
+      // Water-to-water source inlet set, °C (same for every heating letter).
+      return (s.tins === null || s.tins === undefined) ? '' : 'source inlet set ' + s.tins + ' °C';
+    }
+    if (quantity === 'sflow') {
+      // Water-to-water source flow set: volume m³/h or mass kg/s. Never the sink set.
+      if (s.sflow === null || s.sflow === undefined) { return ''; }
+      return 'source flow set ' + s.sflow + ' ' + (s.sflow_type === 'mass' ? 'kg/s' : 'm³/h');
+    }
+    if (quantity === 'dp' || quantity === 'dps') {
+      // Pressure-difference set in bar, the unit of the stored column. Not scaled.
+      return (s[quantity] === null || s[quantity] === undefined) ? '' : 'set ' + s[quantity] + ' bar';
+    }
     if (quantity === 'flow') {
       if (s.flow === null || s.flow === undefined) { return ''; }
       return 'set ' + s.flow + ' ' + (s.flow_type === 'mass' ? 'kg/s' : 'm³/h') + slice;
@@ -584,9 +673,12 @@
      'db_pct_red', 'db_pct_yellow', 'wb_pct_red', 'wb_pct_yellow',
      'flow_pct_red', 'flow_pct_yellow',
      'd_db_k', 'd_dtreturn_k', 's_db_k', 's_wb_k', 's_flow_pct_band', 's_dtreturn_k',
-     'mean_h_db_k', 'mean_h_wb_k', 'mean_h_dtreturn_k', 'mean_h_flow_pct',
+     'mean_h_db_k', 'mean_h_wb_k', 'mean_h_dtreturn_k', 'mean_h_flow_pct', 'mean_h_dp_pct',
      'mean_d_db_k', 'mean_d_wb_k', 'mean_s_db_k', 'mean_s_wb_k', 'mean_s_flow_pct',
-     's_dbwb_k', 'mean_h_dbwb_k', 'mean_s_dbwb_k'
+     's_dbwb_k', 'mean_h_dbwb_k', 'mean_s_dbwb_k',
+     'h_tins_k', 's_tins_k', 'mean_h_tins_k', 'mean_s_tins_k',
+     'h_flow_pct_band', 'mean_h_sflow_pct', 'mean_s_sflow_pct',
+     'parent_tsup_band', 'parent_tmean_band', 'parent_q_band'
     ].forEach(function (k) {
       if (d[k] != null) { _gwMeta[k] = d[k]; }
     });
@@ -600,18 +692,78 @@
     }
     setTitle('gwHdrHDb', 'Share of samples in the saved H window whose dry-bulb is outside Interval H ±1 K');
     setTitle('gwHdrEqDb', 'Same dry-bulb check on the saved equilibrium window');
-    setTitle('gwHdrEvalDb', 'Same dry-bulb check on the saved evaluation window');
+    setTitle('gwHdrEvalDb', 'Same dry-bulb check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock)');
     setTitle('gwHdrHWb', 'Share of samples in the saved H window whose wet-bulb is outside Interval H ±1 K');
     setTitle('gwHdrEqWb', 'Same wet-bulb check on the saved equilibrium window');
-    setTitle('gwHdrEvalWb', 'Same wet-bulb check on the saved evaluation window');
+    setTitle('gwHdrEvalWb', 'Same wet-bulb check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock)');
     setTitle('gwHdrHFl', 'Share of samples in the saved H window whose flow is outside Interval H ±2.5 % (fixed flow only)');
     setTitle('gwHdrEqFl', 'Same flow check on the saved equilibrium window');
-    setTitle('gwHdrEvalFl', 'Same flow check on the saved evaluation window');
+    setTitle('gwHdrEvalFl', 'Same flow check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock)');
+    // Pressure difference, sink and water-to-water source, in bar (the stored
+    // columns). Each sample's sign is removed; set and samples are not scaled.
+    var dpBand = (_gwMeta.mean_h_dp_pct != null) ? _gwMeta.mean_h_dp_pct : 10;
+    var dpWhat = 'sink pressure difference, sign removed, bar';
+    var dpsWhat = 'source pressure difference, sign removed, bar';
+    var dpNa = ' Empty with the reason when the unit has no dp_set_bar, the row is variable flow, or the sheet has no Pressure difference.';
+    var dpsNa = ' Water-to-water only. Empty with the reason when the unit is not water-to-water, the source flow is not fixed, there is no dp_source_set_bar, or the sheet has no Pressure difference_source.';
+    setTitle('gwHdrHDp', 'Share of samples in the saved H window outside dp_set_bar ±' + dpBand + ' % (fixed flow only); ' + dpWhat + '.' + dpNa);
+    setTitle('gwHdrEqDp', 'Same check on the saved equilibrium window (±' + dpBand + ' %); ' + dpWhat + '.' + dpNa);
+    setTitle('gwHdrEvalDp', 'Same check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock) (±' + dpBand + ' %); ' + dpWhat + '.' + dpNa);
+    setTitle('gwHdrHDps', 'Share of samples in the saved H window outside dp_source_set_bar ±' + dpBand + ' % (fixed source flow only); ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEqDps', 'Same source check on the saved equilibrium window (±' + dpBand + ' %); ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEvalDps', 'Same source check on Eval (water-to-water: the saved evaluation clock) (±' + dpBand + ' %); ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrHMeanDp', 'Saved H window: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + '. Table 4 has no mean cell, so the individual width is used (fixed flow only).');
+    setTitle('gwHdrEqMeanDp', 'Saved equilibrium window: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + ' (fixed flow only).');
+    setTitle('gwHdrEvalMeanDp', 'Eval: mean |Δp| against dp_set_bar, band ±' + dpBand + ' % of set; ' + dpWhat + ' (fixed flow only).');
+    setTitle('gwHdrHMeanDps', 'Saved H window: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEqMeanDps', 'Saved equilibrium window: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEvalMeanDps', 'Eval: mean |Δp| source against dp_source_set_bar, band ±' + dpBand + ' % of set; ' + dpsWhat + '.' + dpsNa);
+    setTitle('gwHdrEvalDpAbs', 'Eval mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
+    setTitle('gwHdrEval0DpAbs', 'Eval0 mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
+    setTitle('gwHdrEqDpAbs', 'Saved equilibrium window, mean |Δp| bar: ' + dpWhat + '. The mean of the absolute value of each sample. Not a deviation, not an absolute pressure.');
+    setTitle('gwHdrEvalDpsAbs', 'Eval mean |Δp| source bar: ' + dpsWhat + '. The mean of the absolute value of each sample. Not a deviation.' + dpsNa);
+    setTitle('gwHdrEval0DpsAbs', 'Eval0 mean |Δp| source bar: ' + dpsWhat + '. The mean of the absolute value of each sample. Not a deviation.' + dpsNa);
+    setTitle('gwHdrEqDpsAbs', 'Saved equilibrium window, mean |Δp| source bar: ' + dpsWhat + '. The mean of the absolute value of each sample. Not a deviation.' + dpsNa);
+    // Water-to-water source inlet temperature (T_in_source), Table 4 liquid heat
+    // source. Not the indoor return (dTreturn) and not the source pressure.
+    var tinsWhat = 'liquid heat source inlet temperature T_in_source against the 10 °C source inlet set (not the indoor return, not the source pressure)';
+    var tinsNa = ' Water-to-water heating rows only; empty with the reason on air-to-water, hybrid and cooling rows, or when the sheet has no T_in_source.';
+    setTitle('gwHdrHTins', 'Share of samples in the saved H window outside ±' + _gwMeta.h_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrEqTins', 'Same source inlet check on the saved equilibrium window (±' + _gwMeta.h_tins_k + ' K); ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrEvalTins', 'Same source inlet check on Eval (water-to-water: the saved evaluation clock) (±' + _gwMeta.h_tins_k + ' K); ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrSTins', 'Union of saved S spans: share of samples outside ±' + _gwMeta.s_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrHMeanTins', 'Saved H window: mean T_in_source minus the 10 °C set, band ±' + _gwMeta.mean_h_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrSMeanTins', 'Union of saved S spans: mean T_in_source minus the 10 °C set, band ±' + _gwMeta.mean_s_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrEqMeanTins', 'Saved equilibrium window: mean T_in_source minus the 10 °C set, band ±' + _gwMeta.mean_h_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrEvalMeanTins', 'Eval: mean T_in_source minus the 10 °C set, band ±' + _gwMeta.mean_h_tins_k + ' K; ' + tinsWhat + '.' + tinsNa);
+    setTitle('gwHdrEvalTinsAbs', 'Eval mean source inlet °C: the mean of T_in_source. Not a deviation.' + tinsNa);
+    setTitle('gwHdrEval0TinsAbs', 'Eval0 mean source inlet °C: the mean of T_in_source. Not a deviation. Water-to-water does not slide, so this stays empty there with the does-not-slide reason.' + tinsNa);
+    setTitle('gwHdrEqTinsAbs', 'Saved equilibrium window, mean source inlet °C: the mean of T_in_source. Not a deviation.' + tinsNa);
+    // Water-to-water source flow (Table 4, liquid heat source, footnote d).
+    var sflWhat = 'liquid heat source flow: volume flow_source (m³/h) or mass flow_source (kg/s), whichever source_flow_type names, against source_flow_set_value (not the sink flow)';
+    var sflNa = ' Water-to-water with a fixed source flow only, heating and cooling rows alike; empty with the reason on air-to-water and hybrid rows, a variable source flow, a missing source flow type or set, or when the sheet has no such column.';
+    setTitle('gwHdrHSfl', 'Share of samples in the saved H window outside ±' + _gwMeta.h_flow_pct_band + ' % of set; ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrEqSfl', 'Same source flow check on the saved equilibrium window (±' + _gwMeta.h_flow_pct_band + ' % of set); ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrEvalSfl', 'Same source flow check on Eval (water-to-water: the saved evaluation clock) (±' + _gwMeta.h_flow_pct_band + ' % of set); ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrSSfl', 'Union of saved S spans: share of samples outside ±' + _gwMeta.s_flow_pct_band + ' % of set; ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrHMeanSfl', 'Saved H window: (mean − set) / set × 100, band ±' + _gwMeta.mean_h_sflow_pct + ' % of set; ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrSMeanSfl', 'Union of saved S spans: (mean − set) / set × 100, band ±' + _gwMeta.mean_s_sflow_pct + ' % of set; ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrEqMeanSfl', 'Saved equilibrium window: (mean − set) / set × 100, band ±' + _gwMeta.mean_h_sflow_pct + ' % of set; ' + sflWhat + '.' + sflNa);
+    setTitle('gwHdrEvalMeanSfl', 'Eval: (mean − set) / set × 100, band ±' + _gwMeta.mean_h_sflow_pct + ' % of set; ' + sflWhat + '.' + sflNa);
+    var sflAbsNa = ' Water-to-water rows only (any source flow mode); empty with the reason on other rows or when the sheet has no such column. Not a deviation.';
+    setTitle('gwHdrEvalSVfl', 'Eval mean source volume flow m³/h: the mean of volume flow_source.' + sflAbsNa);
+    setTitle('gwHdrEvalSMfl', 'Eval mean source mass flow kg/s: the mean of mass flow_source.' + sflAbsNa);
+    setTitle('gwHdrEval0SVfl', 'Eval0 mean source volume flow m³/h. Water-to-water does not slide, so this stays empty there with the does-not-slide reason.' + sflAbsNa);
+    setTitle('gwHdrEval0SMfl', 'Eval0 mean source mass flow kg/s. Water-to-water does not slide, so this stays empty there with the does-not-slide reason.' + sflAbsNa);
+    setTitle('gwHdrEqSVfl', 'Saved equilibrium window, mean source volume flow m³/h: the mean of volume flow_source.' + sflAbsNa);
+    setTitle('gwHdrEqSMfl', 'Saved equilibrium window, mean source mass flow kg/s: the mean of mass flow_source.' + sflAbsNa);
     setTitle('gwHdrHDt', 'Share of samples in the saved H window whose |T_return,emu − T_return,calc| exceeds ±' + band + ' K');
     setTitle('gwHdrEqDt', 'Same return check on the saved equilibrium window (±' + band + ' K)');
-    setTitle('gwHdrEvalDt', 'Same return check on the saved evaluation window (±' + band + ' K)');
-    setTitle('gwHdrDcop', 'First ' + slice + ' min against last ' + slice + ' min of the saved evaluation window. '
-      + gwDeltaMeaning() + ' The ↗ button opens the sliding ' + (_gwMeta.eval_min || 70) + '-min figure.');
+    setTitle('gwHdrEvalDt', 'Same return check on Eval (sliding rows: the first step whose ΔCOP passes; water-to-water and cooling: the saved evaluation clock) (±' + band + ' K)');
+    setTitle('gwHdrDcop', 'First ' + slice + ' min against last ' + slice + ' min of Eval. '
+      + gwDeltaMeaning() + ' Air-to-water heating and hybrid rows only; water-to-water and '
+      + 'air-to-water cooling rows leave it empty. On those rows the ↗ button opens the sliding '
+      + (_gwMeta.eval_min || 70) + '-min figure.');
     setTitle('gwHdrDDb', 'Union of saved D spans: dry-bulb outside ±' + _gwMeta.d_db_k + ' K (not Interval H ±1 K)');
     setTitle('gwHdrDDt', 'Union of saved D spans: |dTreturn| outside ±' + _gwMeta.d_dtreturn_k + ' K');
     setTitle('gwHdrSDb', 'Union of saved S spans: dry-bulb outside ±' + _gwMeta.s_db_k + ' K');
@@ -633,6 +785,17 @@
     setTitle('gwHdrSMeanWb', 'Union of saved S spans: mean wet-bulb minus setpoint, band ±' + _gwMeta.mean_s_wb_k + ' K');
     setTitle('gwHdrHMeanDbWb', 'Saved H window: mean of dry-bulb minus wet-bulb minus its 1 K target, band ±' + _gwMeta.mean_h_dbwb_k + ' K (air-source heating, wet-bulb = dry-bulb − 1 K only)');
     setTitle('gwHdrSMeanDbWb', 'Union of saved S spans: mean of dry-bulb minus wet-bulb minus its 1 K target, band ±' + _gwMeta.mean_s_dbwb_k + ' K (air-source heating, wet-bulb = dry-bulb − 1 K only)');
+    setTitle('gwEvalMeansGroup', 'Means of Eval: supply, heating capacity, cooling capacity, power and COP, then the arithmetic operating means. On an air-to-water heating or hybrid row Eval is the first ' + (_gwMeta.eval_min || 70) + '-min step after the saved equilibrium end whose ΔCOP is not below −' + _gwMeta.delta_cop_pct + ' % (exactly −' + _gwMeta.delta_cop_pct + ' % passes), stepped by ' + slice + ' min like the ΔCOP figure; a stored defrost ends the search. Permissible deviations do not choose it. Empty with the reason when no step passes. Water-to-water and cooling rows do not slide: Eval is the saved evaluation clock. Eval is never written as a clock. Dry-bulb is empty on a water source; wet-bulb is empty on a water source and on cooling.');
+    setTitle('gwEval0Group', 'Eval0, the first evaluation length after equilibrium. Eval0 starts when equilibrium ends and lasts the evaluation length. It does not contain the equilibrium period. It shows the same cells as Eval and is not read from the saved evaluation start. When Eval0 and Eval are the same span both blocks show the same numbers. Air-to-water heating and hybrid only; n/a on water-to-water and cooling rows, which do not slide. Hidden with Show Eval0.');
+    setTitle('gwEqOpGroup', 'Arithmetic means of the saved equilibrium window. Same rules as the evaluation means.');
+    setTitle('gwEvalParentGroup', 'Eval judged with the parent Deviations bands: mean minus set, inside or outside the band. For the analyst to read; these never choose Eval. Equilibrium gets no such verdict.');
+    setTitle('gwHdrEvalTsupDev', 'Eval supply mean (the Tsup column above) minus the supply set, band ±' + _gwMeta.parent_tsup_band + ' K');
+    setTitle('gwHdrEvalTmeanDev', 'Eval mean water temperature minus the Table 3 mean, band ±' + _gwMeta.parent_tmean_band + ' K (variable flow only)');
+    setTitle('gwHdrEvalQDev', 'Eval corrected capacity (the Q column above) against Qset, band ±' + _gwMeta.parent_q_band + ' % of Qset');
+    setTitle('gwHdrEvalQc', 'Cooling rows only: Eval cooling capacity, corrected when available, otherwise uncorrected');
+    setTitle('gwHdrEvalQcDev', 'Cooling rows only: Eval cooling capacity against the building cooling load (design cooling capacity × (tdb_set − 16) / (tdb_A − 16)), band ±' + _gwMeta.parent_q_band + ' % of the load');
+    setTitle('gwEqMeanGroup', 'Saved equilibrium window: mean minus set, with the Interval H mean bands and rules');
+    setTitle('gwEvalMeanGroup', 'Eval: mean minus set, with the Interval H mean bands and rules');
     setTitle('gwHdrSMeanFl', 'Union of saved S spans: mean flow against set, band ±' + _gwMeta.mean_s_flow_pct + ' % of set (fixed flow only)');
   }
 
@@ -650,6 +813,8 @@
       var hmR = r.h_mean_reasons || {};
       var dmR = r.d_mean_reasons || {};
       var smR = r.s_mean_reasons || {};
+      var eqmR = r.eq_mean_reasons || {};
+      var evmR = r.eval_mean_reasons || {};
       // `#`, not rowid: the same number this entry has on Mean Values and
       // Deviations. Filters hide rows, so it never renumbers.
       tr.appendChild(gwCell(r.index === null || r.index === undefined ? '' : r.index, 'gw-num'));
@@ -672,10 +837,82 @@
       tr.appendChild(gwCell(gwValue(r.parent_q, 3), 'gw-num'));
       tr.appendChild(gwCell(gwValue(r.parent_p, 3), 'gw-num'));
       tr.appendChild(gwCell(gwValue(r.parent_cop, 3), 'gw-num'));
-      tr.appendChild(gwCell(gwValue(r.eval_tsup, 2), 'gw-num'));
-      tr.appendChild(gwCell(gwValue(r.eval_q, 3), 'gw-num'));
-      tr.appendChild(gwCell(gwValue(r.eval_p, 3), 'gw-num'));
-      tr.appendChild(gwCell(gwValue(r.eval_cop, 3), 'gw-num'));
+      // Eval: a sliding row's first step whose ΔCOP passes; otherwise the saved
+      // evaluation clock. Empty is n/a with its reason.
+      var ebR = r.eval_block_reasons || {};
+      var evalSpan = (r.eval_span_start != null && r.eval_span_end != null)
+        ? ('Eval = ' + gwSeconds(r.eval_span_start) + '–' + gwSeconds(r.eval_span_end) + ' s')
+        : (r.delta_cop_walk ? ('no Eval: ' + (r.eval_span_reason || 'not scored yet'))
+                            : 'the saved evaluation clock (this row does not slide)');
+      function gwBlockCell(v, digits, reason, cls, title) {
+        if (v === null || v === undefined) {
+          var na = gwNa(reason || (r.delta_cop_walk ? evalSpan : '') || 'no value');
+          if (cls) { na.classList.add(cls); }
+          return na;
+        }
+        return gwCell(gwValue(v, digits), 'gw-num' + (cls ? ' ' + cls : ''), title || '');
+      }
+      tr.appendChild(gwBlockCell(r.eval_tsup, 2, ebR.tsup, '', evalSpan));
+      tr.appendChild(gwBlockCell(r.eval_q, 3, ebR.q, '', evalSpan));
+      // Cooling rows: evaluation cooling capacity, beside the heating capacity.
+      var qcR = r.eval_qc_reasons || {};
+      tr.appendChild((r.eval_qc_kw === null || r.eval_qc_kw === undefined)
+        ? gwNa(qcR.qc_kw || 'no value') : gwCell(gwValue(r.eval_qc_kw, 3), 'gw-num'));
+      tr.appendChild(gwBlockCell(r.eval_p, 3, ebR.p, '', evalSpan));
+      tr.appendChild(gwBlockCell(r.eval_cop, 3, ebR.cop, '', evalSpan));
+      // Operating means of the stored evaluation / equilibrium span; empty is n/a with its reason.
+      function gwOpCells(slot) {
+        var why = r[slot + '_op_reasons'] || {};
+        [['avg_t_db', 2], ['avg_t_wb', 2], ['dtreturn_avg', 2], ['avg_t_mean_log', 2],
+         ['avg_volume_flow', 3], ['avg_mass_flow', 3],
+         ['avg_volume_flow_source', 3], ['avg_mass_flow_source', 3], ['avg_dp_abs', 3],
+         ['avg_dp_source_abs', 3], ['avg_t_in_source', 2]].forEach(function (m) {
+          var v = r[slot + '_' + m[0]];
+          tr.appendChild((v === null || v === undefined)
+            ? gwNa(why[m[0]] || 'no value') : gwCell(gwValue(v, m[1]), 'gw-num'));
+        });
+      }
+      gwOpCells('eval');
+      var epR = r.eval_parent_reasons || {};
+      tr.appendChild(gwMeanCell(r.eval_mean_tsup_k, epR.tsup, _gwMeta.parent_tsup_band, 'K', ''));
+      tr.appendChild(gwMeanCell(r.eval_mean_tmean_k, epR.tmean, _gwMeta.parent_tmean_band, 'K', ''));
+      tr.appendChild(gwMeanCell(r.eval_mean_q_pct, epR.q, _gwMeta.parent_q_band, '% of Qset', ''));
+      // Cooling rows: the evaluation cooling capacity against the cooling load.
+      tr.appendChild(gwMeanCell(r.eval_qc_dev_pct, qcR.qc_dev, _gwMeta.parent_q_band,
+                                '% of the cooling load', ''));
+      // Eval0 = [eq end, eq end + eval length]: the Eval cells on that span. Shown
+      // even when it is the same span as Eval. n/a on rows that do not slide.
+      var e0R = r.eval0_reasons || {};
+      var e0Span = (r.eval0_start != null && r.eval0_end != null)
+        ? ('Eval0 = ' + gwSeconds(r.eval0_start) + '–' + gwSeconds(r.eval0_end) + ' s') : '';
+      [['tsup', 2], ['q', 3], ['qc_kw', 3], ['p', 3], ['cop', 3],
+       ['avg_t_db', 2], ['avg_t_wb', 2], ['dtreturn_avg', 2], ['avg_t_mean_log', 2],
+       ['avg_volume_flow', 3], ['avg_mass_flow', 3],
+       ['avg_volume_flow_source', 3], ['avg_mass_flow_source', 3], ['avg_dp_abs', 3],
+       ['avg_dp_source_abs', 3], ['avg_t_in_source', 2]].forEach(function (c) {
+        var v = r['eval0_' + c[0]];
+        tr.appendChild((v === null || v === undefined)
+          ? (function () { var na = gwNa(e0R[c[0]] || 'no value'); na.classList.add('gw-eval0'); return na; })()
+          : gwCell(gwValue(v, c[1]), 'gw-num gw-eval0', e0Span));
+      });
+      [[r.eval0_mean_tsup_k, e0R.mean_tsup_k, _gwMeta.parent_tsup_band, 'K'],
+       [r.eval0_mean_tmean_k, e0R.mean_tmean_k, _gwMeta.parent_tmean_band, 'K'],
+       [r.eval0_mean_q_pct, e0R.mean_q_pct, _gwMeta.parent_q_band, '% of Qset'],
+       [r.eval0_qc_dev_pct, e0R.qc_dev_pct, _gwMeta.parent_q_band, '% of the cooling load']
+      ].forEach(function (m) {
+        var td = gwMeanCell(m[0], m[1] || 'no value', m[2], m[3], '');
+        td.classList.add('gw-eval0');
+        tr.appendChild(td);
+      });
+      var e0Dcop = gwDeltaCell(r.eval0_delta_cop, e0R.delta_cop || 'no value', null);
+      if (r.eval0_delta_cop !== null && r.eval0_delta_cop !== undefined) {
+        e0Dcop.title = 'First against last ' + _gwMeta.delta_cop_slice_min
+          + ' min of Eval0 [equilibrium end, equilibrium end + ' + (r.eval_min || 70) + ' min]'
+          + (e0Span ? ' (' + e0Span + ')' : '') + ' — ' + gwDeltaMeaning();
+      }
+      e0Dcop.classList.add('gw-eval0');
+      tr.appendChild(e0Dcop);
+      gwOpCells('eq');
       // D1 / D2 (Pelec split), equilibrium, H: an empty piece is n/a with its reason.
       var pieceR = r.piece_reasons || {};
       ['d1pre', 'd2body', 'eq', 'h'].forEach(function (slot) {
@@ -694,6 +931,27 @@
       tr.appendChild(gwPctCell(r.h_flow_pct, flR.h, 'flow'));
       tr.appendChild(gwPctCell(r.eq_flow_pct, flR.eq, 'flow'));
       tr.appendChild(gwPctCell(r.eval_flow_pct, flR.eval, 'flow'));
+      // Source flow: water-to-water fixed source flow only, flow thresholds.
+      var sflR = r.sflow_reasons || {};
+      tr.appendChild(gwPctCell(r.h_sflow_pct, sflR.h, 'flow'));
+      tr.appendChild(gwPctCell(r.eq_sflow_pct, sflR.eq, 'flow'));
+      tr.appendChild(gwPctCell(r.eval_sflow_pct, sflR.eval, 'flow'));
+      // Pressure %: coloured with the flow thresholds. D and S have none.
+      var dpR = r.dp_reasons || {};
+      tr.appendChild(gwPctCell(r.h_dp_pct, dpR.h, 'flow'));
+      tr.appendChild(gwPctCell(r.eq_dp_pct, dpR.eq, 'flow'));
+      tr.appendChild(gwPctCell(r.eval_dp_pct, dpR.eval, 'flow'));
+      // Source pressure difference: water-to-water fixed source flow only.
+      var dpsR = r.dps_reasons || {};
+      tr.appendChild(gwPctCell(r.h_dps_pct, dpsR.h, 'flow'));
+      tr.appendChild(gwPctCell(r.eq_dps_pct, dpsR.eq, 'flow'));
+      tr.appendChild(gwPctCell(r.eval_dps_pct, dpsR.eval, 'flow'));
+      // Source inlet temperature: water-to-water heating only. Coloured with
+      // the dTreturn thresholds (a temperature band in K).
+      var tinsR = r.tins_reasons || {};
+      tr.appendChild(gwPctCell(r.h_tins_pct, tinsR.h, 'dtreturn'));
+      tr.appendChild(gwPctCell(r.eq_tins_pct, tinsR.eq, 'dtreturn'));
+      tr.appendChild(gwPctCell(r.eval_tins_pct, tinsR.eval, 'dtreturn'));
       tr.appendChild(gwPctCell(r.h_dtreturn_pct, reasons.h, 'dtreturn'));
       tr.appendChild(gwPctCell(r.eq_dtreturn_pct, reasons.eq, 'dtreturn'));
       tr.appendChild(gwPctCell(r.eval_dtreturn_pct, reasons.eval, 'dtreturn'));
@@ -702,7 +960,9 @@
       tr.appendChild(gwPctCell(r.s_db_pct, sR.db, 'db'));
       tr.appendChild(gwPctCell(r.s_wb_pct, sR.wb, 'wb'));
       tr.appendChild(gwPctCell(r.s_flow_pct, sR.flow, 'flow'));
+      tr.appendChild(gwPctCell(r.s_sflow_pct, sR.sflow, 'flow'));
       tr.appendChild(gwPctCell(r.s_dtreturn_pct, sR.dtreturn, 'dtreturn'));
+      tr.appendChild(gwPctCell(r.s_tins_pct, sR.tins, 'dtreturn'));
       var dwR = r.dbwb_reasons || {};
       tr.appendChild(gwPctCell(r.s_dbwb_pct, dwR.s, 'wb'));
       // The three mean groups carry one class so the checkbox can hide them as
@@ -712,20 +972,44 @@
        [r.h_mean_wb_k, hmR.wb, _gwMeta.mean_h_wb_k, 'K', 'wb'],
        [r.h_mean_dtreturn_k, hmR.dtreturn, _gwMeta.mean_h_dtreturn_k, 'K', 'dtreturn'],
        [r.h_mean_flow_pct, hmR.flow, _gwMeta.mean_h_flow_pct, '% of set', 'flow'],
+       [r.h_mean_sflow_pct, hmR.sflow, _gwMeta.mean_h_sflow_pct, '% of set', 'sflow'],
+       [r.h_mean_dp_pct, hmR.dp, _gwMeta.mean_h_dp_pct, '% of set', 'dp'],
+       [r.h_mean_dps_pct, hmR.dps, _gwMeta.mean_h_dp_pct, '% of set', 'dps'],
+       [r.h_mean_tins_k, hmR.tins, _gwMeta.mean_h_tins_k, 'K', 'tins'],
        [r.h_mean_dbwb_k, dwR.h_mean, _gwMeta.mean_h_dbwb_k, 'K', 'dbwb'],
        [r.d_mean_db_k, dmR.db, _gwMeta.mean_d_db_k, 'K', 'db'],
        [r.d_mean_wb_k, dmR.wb, _gwMeta.mean_d_wb_k, 'K', 'wb'],
        [r.s_mean_db_k, smR.db, _gwMeta.mean_s_db_k, 'K', 'db'],
        [r.s_mean_wb_k, smR.wb, _gwMeta.mean_s_wb_k, 'K', 'wb'],
        [r.s_mean_flow_pct, smR.flow, _gwMeta.mean_s_flow_pct, '% of set', 'flow'],
-       [r.s_mean_dbwb_k, dwR.s_mean, _gwMeta.mean_s_dbwb_k, 'K', 'dbwb']
+       [r.s_mean_sflow_pct, smR.sflow, _gwMeta.mean_s_sflow_pct, '% of set', 'sflow'],
+       [r.s_mean_tins_k, smR.tins, _gwMeta.mean_s_tins_k, 'K', 'tins'],
+       [r.s_mean_dbwb_k, dwR.s_mean, _gwMeta.mean_s_dbwb_k, 'K', 'dbwb'],
+       // Equilibrium / evaluation: the Interval H mean widths, by rule.
+       [r.eq_mean_db_k, eqmR.db, _gwMeta.mean_h_db_k, 'K', 'db'],
+       [r.eq_mean_wb_k, eqmR.wb, _gwMeta.mean_h_wb_k, 'K', 'wb'],
+       [r.eq_mean_dtreturn_k, eqmR.dtreturn, _gwMeta.mean_h_dtreturn_k, 'K', 'dtreturn'],
+       [r.eq_mean_flow_pct, eqmR.flow, _gwMeta.mean_h_flow_pct, '% of set', 'flow'],
+       [r.eq_mean_sflow_pct, eqmR.sflow, _gwMeta.mean_h_sflow_pct, '% of set', 'sflow'],
+       [r.eq_mean_dp_pct, eqmR.dp, _gwMeta.mean_h_dp_pct, '% of set', 'dp'],
+       [r.eq_mean_dps_pct, eqmR.dps, _gwMeta.mean_h_dp_pct, '% of set', 'dps'],
+       [r.eq_mean_tins_k, eqmR.tins, _gwMeta.mean_h_tins_k, 'K', 'tins'],
+       [r.eval_mean_db_k, evmR.db, _gwMeta.mean_h_db_k, 'K', 'db'],
+       [r.eval_mean_wb_k, evmR.wb, _gwMeta.mean_h_wb_k, 'K', 'wb'],
+       [r.eval_mean_dtreturn_k, evmR.dtreturn, _gwMeta.mean_h_dtreturn_k, 'K', 'dtreturn'],
+       [r.eval_mean_flow_pct, evmR.flow, _gwMeta.mean_h_flow_pct, '% of set', 'flow'],
+       [r.eval_mean_sflow_pct, evmR.sflow, _gwMeta.mean_h_sflow_pct, '% of set', 'sflow'],
+       [r.eval_mean_dp_pct, evmR.dp, _gwMeta.mean_h_dp_pct, '% of set', 'dp'],
+       [r.eval_mean_dps_pct, evmR.dps, _gwMeta.mean_h_dp_pct, '% of set', 'dps'],
+       [r.eval_mean_tins_k, evmR.tins, _gwMeta.mean_h_tins_k, 'K', 'tins']
       ].forEach(function (m) {
         var td = gwMeanCell(m[0], m[1], m[2], m[3], gwSetLabel(r, m[4]));
         td.classList.add('gw-mean-dev');
         tr.appendChild(td);
       });
       var dcopTd = gwDeltaCell(r.eval_delta_cop, r.delta_cop_reason, r);
-      dcopTd.appendChild(gwTraceButton(r));
+      // Air-to-water heating and hybrid only: no walk on water-to-water or cooling rows.
+      if (r.delta_cop_walk) { dcopTd.appendChild(gwTraceButton(r)); }
       tr.appendChild(dcopTd);
       tr.appendChild(gwCell(r.note || '', 'gw-note'));
       // The Entry block stays put while the score columns scroll sideways.
@@ -780,6 +1064,24 @@
       box.addEventListener('change', gwApplyMeanDevs);
     }
     gwApplyMeanDevs();
+  })();
+
+  /* Show Eval0: same pattern, on at load and never remembered. */
+  function gwApplyEval0() {
+    var box = document.getElementById('gwShowEval0');
+    var table = document.getElementById('gwTable');
+    if (!box || !table) { return; }
+    table.classList.toggle('gw-hide-eval0', !box.checked);
+    gwSyncFreeze();
+  }
+
+  (function () {
+    var box = document.getElementById('gwShowEval0');
+    if (box) {
+      box.checked = true;
+      box.addEventListener('change', gwApplyEval0);
+    }
+    gwApplyEval0();
   })();
 
   window.addEventListener('resize', gwSyncFreeze);

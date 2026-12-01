@@ -44,6 +44,12 @@
                 {% else %}
                   {{ p.flow_mode or '—' }}
                 {% endif %}
+                {% if p.get('dp_set_bar') is not none %}
+                  <br><small class="text-muted" title="Sink pressure-difference set (dp_set_bar), bar">|Δp| {{ p.dp_set_bar }} bar</small>
+                {% endif %}
+                {% if p.unit_type == 'water_water' and p.get('dp_source_set_bar') is not none %}
+                  <br><small class="text-muted" title="Source pressure-difference set (dp_source_set_bar), bar">|Δp| source {{ p.dp_source_set_bar }} bar</small>
+                {% endif %}
               </td>
               <td>
                 {% if p.unit_type == 'air_water' %}
@@ -55,6 +61,9 @@
                     {% set _ = cbits.append('variable') %}
                   {% endif %}
                   {{ cbits | join(', ') if cbits else '—' }}
+                  {% if p.cooling_flow_mode == 'fixed' and p.get('dp_cooling_set_bar') is not none %}
+                    <br><small class="text-muted" title="Cooling sink pressure-difference set (dp_cooling_set_bar), bar">|Δp| {{ p.dp_cooling_set_bar }} bar</small>
+                  {% endif %}
                 {% else %}
                   —
                 {% endif %}
@@ -137,8 +146,12 @@
             </select>
           </div>
           <div class="form-group col-md-3">
-            <label>flow_set_value</label>
+            <label id="flowSetLabel" data-key="flow_set_value">flow_set_value</label>
             <input class="form-control" name="flow_set_value" type="number" step="any">
+          </div>
+          <div class="form-group col-md-3">
+            <label title="Sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Read on heating and hybrid rows with flow_mode fixed only; a cooling row uses dp_cooling_set_bar. Empty = no pressure check.">Pressure difference set bar (dp_set_bar)</label>
+            <input class="form-control" name="dp_set_bar" type="number" step="any" min="0">
           </div>
         </div>
         <div class="form-row" id="sourceFlowRow" style="display:none">
@@ -159,8 +172,12 @@
             </select>
           </div>
           <div class="form-group col-md-3">
-            <label>source_flow_set_value</label>
+            <label id="sourceFlowSetLabel" data-key="source_flow_set_value">source_flow_set_value</label>
             <input class="form-control" name="source_flow_set_value" type="number" step="any">
+          </div>
+          <div class="form-group col-md-3">
+            <label title="Source pressure-difference set in bar, the same unit as the stored column Pressure difference_source (sign removed per sample when compared). Typed in bar and used as typed. Water-to-water only; open only when source_flow_mode is fixed. Empty = no source pressure check.">Source pressure difference set bar (dp_source_set_bar)</label>
+            <input class="form-control" name="dp_source_set_bar" type="number" step="any" min="0">
           </div>
           <div class="form-group col-md-3">
             <label>Source (heating)</label>
@@ -189,8 +206,12 @@
             </select>
           </div>
           <div class="form-group col-md-3">
-            <label>Cooling flow (cooling_flow_set_value)</label>
+            <label id="coolingFlowSetLabel" data-key="cooling_flow_set_value">Cooling flow (cooling_flow_set_value)</label>
             <input class="form-control" name="cooling_flow_set_value" type="number" step="any">
+          </div>
+          <div class="form-group col-md-3">
+            <label title="Cooling sink pressure-difference set in bar, the same unit as the stored column Pressure difference (sign removed per sample when compared). Typed in bar and used as typed. Open only when cooling_flow_mode is fixed. Cooling rows only; heating and hybrid rows use dp_set_bar. Empty = no cooling pressure check.">Cooling pressure difference set bar (dp_cooling_set_bar)</label>
+            <input class="form-control" name="dp_cooling_set_bar" type="number" step="any" min="0">
           </div>
           <div class="col-12">
             <small class="form-text text-muted mt-0 mb-2">Cooling design capacity and cooling flow are typed here and stored on the profile. They are not calculated from each other and not scored.</small>
@@ -409,6 +430,9 @@
     f.pdesign_kw.value = (p.pdesign_kw != null) ? p.pdesign_kw : '';
     f.flow_type.value = p.flow_type || '';
     f.flow_set_value.value = (p.flow_set_value != null) ? p.flow_set_value : '';
+    // Bar only.
+    f.dp_set_bar.value = (p.dp_set_bar != null) ? p.dp_set_bar : '';
+    f.dp_source_set_bar.value = (p.dp_source_set_bar != null) ? p.dp_source_set_bar : '';
     f.default_climate.value = p.default_climate || '';
     f.default_application.value = p.default_application || '';
     f.flow_mode.value = p.flow_mode || 'per_test';
@@ -419,6 +443,7 @@
     f.cooling_flow_mode.value = p.cooling_flow_mode || '';
     f.cooling_flow_type.value = p.cooling_flow_type || '';
     f.cooling_flow_set_value.value = (p.cooling_flow_set_value != null) ? p.cooling_flow_set_value : '';
+    f.dp_cooling_set_bar.value = (p.dp_cooling_set_bar != null) ? p.dp_cooling_set_bar : '';
     f.t_hp_on_c.value = (p.t_hp_on_c != null) ? p.t_hp_on_c : '';
     f.t_fb_off_c.value = (p.t_fb_off_c != null) ? p.t_fb_off_c : '';
     ['', 'source_'].forEach(pre => {
@@ -439,6 +464,7 @@
     updateCoolingDesignRow();
     updatePumpRows();
     updateHybridSwitchRow();
+    updateFlowUnitLabels();
   }
 
   // Hybrid switch temperatures: shown only for unit_type hybrid_air_water. The
@@ -507,6 +533,37 @@
     };
   }
 
+  // Pressure sets: only a fixed-flow row is checked. The heating set is open when
+  // the heating flow_mode is fixed; the cooling set (air-to-water) when the cooling
+  // flow mode is fixed.
+  function updateDpSetField() {
+    const f = document.getElementById('profileForm');
+    const coolFixed = f.unit_type.value === 'air_water' && f.cooling_flow_mode.value === 'fixed';
+    f.dp_set_bar.disabled = f.flow_mode.value !== 'fixed';
+    f.dp_cooling_set_bar.disabled = !coolFixed;
+  }
+
+  // Flow-set labels name the unit of the number: m³/h for volume, kg/s for mass.
+  // With no type chosen the label says the unit follows the type.
+  function updateFlowUnitLabels() {
+    const f = document.getElementById('profileForm');
+    [['flowSetLabel', 'flow_type', 'flow_set_value'],
+     ['sourceFlowSetLabel', 'source_flow_type', 'source_flow_set_value'],
+     ['coolingFlowSetLabel', 'cooling_flow_type', 'cooling_flow_set_value']].forEach(([id, typeKey, key]) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const t = f[typeKey].value;
+      const prefix = (id === 'coolingFlowSetLabel') ? 'Cooling flow (' + key + ')' : key;
+      if (t === 'volume') {
+        el.textContent = prefix + ', m³/h';
+      } else if (t === 'mass') {
+        el.textContent = prefix + ', kg/s';
+      } else {
+        el.textContent = prefix + ', unit follows the type (volume m³/h, mass kg/s)';
+      }
+    });
+  }
+
   // Air-to-water cooling design: shown only for unit_type air_water. Stored, not scored.
   function updateCoolingDesignRow() {
     const f = document.getElementById('profileForm');
@@ -515,6 +572,7 @@
     const fixed = f.cooling_flow_mode.value === 'fixed';
     f.cooling_flow_type.disabled = !fixed;
     f.cooling_flow_set_value.disabled = !fixed;
+    updateDpSetField();
   }
 
   // Water-to-water heating source: shown only for unit_type water_water. Inlet and
@@ -539,6 +597,7 @@
     const fixed = f.source_flow_mode.value === 'fixed';
     f.source_flow_type.disabled = !fixed;
     f.source_flow_set_value.disabled = !fixed;
+    f.dp_source_set_bar.disabled = !fixed;
   }
 
   function resetProfileForm() {
@@ -546,6 +605,7 @@
     f.reset();
     updateSourceFlowRow();
     updateCoolingDesignRow();
+    updateFlowUnitLabels();
     updatePumpRows();
     updateHybridSwitchRow();
     f.original_profile_id.value = '';
@@ -569,6 +629,9 @@
   profileFormEl.source_flow_mode.addEventListener('change', updateSourceFlowRow);
   profileFormEl.unit_type.addEventListener('change', updateCoolingDesignRow);
   profileFormEl.cooling_flow_mode.addEventListener('change', updateCoolingDesignRow);
+  profileFormEl.flow_mode.addEventListener('change', updateDpSetField);
+  ['flow_type', 'source_flow_type', 'cooling_flow_type']
+    .forEach(name => profileFormEl[name].addEventListener('change', updateFlowUnitLabels));
   ['unit_type', 'pump_arrangement', 'pump_type', 'source_pump_arrangement', 'source_pump_type']
     .forEach(name => profileFormEl[name].addEventListener('change', updatePumpRows));
   ['unit_type', 'default_climate', 'default_application', 'wb_rule']
@@ -579,6 +642,7 @@
   updateCoolingDesignRow();
   updatePumpRows();
   updateHybridSwitchRow();
+  updateFlowUnitLabels();
 
   document.getElementById('profileForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -623,12 +687,22 @@
       original_destination: (f.original_destination.value || f.destination.value),
       update_entries: updateEntries
     };
+    // Pressure set: a number or empty (empty removes it). Not sent while the field
+    // is closed, so switching to variable flow does not erase a stored set.
+    if (!f.dp_set_bar.disabled) {
+      payload.dp_set_bar = f.dp_set_bar.value.trim();
+    }
     // Other unit types omit the source keys so a save does not clear them.
     if (f.unit_type.value === 'water_water') {
       const srcFixed = f.source_flow_mode.value === 'fixed';
       payload.source_flow_mode = f.source_flow_mode.value;
       payload.source_flow_type = srcFixed ? f.source_flow_type.value : '';
       payload.source_flow_set_value = srcFixed ? f.source_flow_set_value.value : '';
+      // Source pressure-difference set, bar: sent only while the source flow is
+      // fixed, so switching to variable does not erase a stored set.
+      if (srcFixed) {
+        payload.dp_source_set_bar = f.dp_source_set_bar.value.trim();
+      }
     }
     // Other unit types omit the cooling keys so a save does not clear them.
     if (f.unit_type.value === 'air_water') {
@@ -637,6 +711,9 @@
       payload.cooling_flow_mode = f.cooling_flow_mode.value;
       payload.cooling_flow_type = coolFixed ? f.cooling_flow_type.value : '';
       payload.cooling_flow_set_value = coolFixed ? f.cooling_flow_set_value.value : '';
+      // Cooling pressure-difference set, bar: a positive number or empty (empty
+      // removes it). A cooling flow that is not fixed removes it, like the flow value.
+      payload.dp_cooling_set_bar = coolFixed ? f.dp_cooling_set_bar.value.trim() : '';
     }
     // Other unit types omit the hybrid switch keys so a save does not clear them.
     if (f.unit_type.value === 'hybrid_air_water') {

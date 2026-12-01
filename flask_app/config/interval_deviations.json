@@ -4,7 +4,10 @@
   "_dtreturn_comment": "dtreturn_k is the individual liquid sink INLET half-width in K: dTreturn = T_return_emu - T_return_calc, measured return minus set return. Interval H is +/-0.5 K and equilibrium and evaluation carry the same +/-0.5 K. The parent Deviations page keeps its own full-cycle band (-2...+2 K) in permissible_deviations.json. An interval without dtreturn_k is shown as n/a, never as 0 %.",
   "_ds_comment": "Interval D and S individual half-widths from the draft transient table (air-to-water). Encode only filled cells: a missing key is n/a, never 0. Do not copy the Interval H keys onto D or S - that would score them with the +/-1 K of H.",
   "_mean_comment": "mean_* keys are the MEAN half-widths of the draft transient table: one arithmetic mean per interval against its setpoint, not a share of samples. Guideline Windows scores them as H / D / S mean columns (K, or % of set for flow). They are a different quantity from the individual widths above, so H mean DB is +/-0.3 K while H individual DB stays +/-1 K, and they must not be copied onto the parent Deviations page (mean DB there stays 0.6 K). A draft cell that is - or ? has no key here and stays n/a: H has no mean Tsup, D has no mean Tsup / flow / inlet, S has no mean Tsup / inlet, and Tmean is undecided on H, D and S.",
+  "_dp_comment": "dp_instantaneous_pct is Table 4's ±10 % on each individual static pressure difference during interval H or C, fixed flow only. Equilibrium and evaluation reuse the H key. D and S have no key. There is no mean cell in Table 4; the mean columns use this same ±10 % so a mean can be read against the set. Each sample is read as its absolute value (sign removed). The sink set is the profile key dp_set_bar, in bar, the unit of the stored column Pressure difference. On a water-to-water unit with a fixed source flow, the same ±10 % applies to Pressure difference_source against dp_source_set_bar, in bar. Nothing is scaled. Results.dpfix is not this set.",
   "_db_minus_wb_comment": "db_minus_wb_k / mean_db_minus_wb_k are the half-widths of T_outdoor (DB) - T_outdoor (WB) around its target, the dry-bulb setpoint minus the wet-bulb setpoint (1 K with wb_rule db_minus_1k). Guideline Windows only, air-source heating rows with that rule only: H mean, S individual and S mean. D, equilibrium and evaluation have no key and are not scored. The separate db_k / wb_k checks are unchanged.",
+  "_tin_source_comment": "tin_source_k / mean_tin_source_k are Table 4's liquid heat source INLET temperature half-widths in K: T_in_source minus the condition set's t_in_source_set (10 C, every heating letter, water-to-water heating only). H: +/-0.5 K each sample, +/-0.2 K on the mean; equilibrium and evaluation reuse the H keys. S: +/-0.5 K each sample and +/-0.5 K on the mean. D has no key and stays n/a. Not the source outlet and not the 3 K inlet-minus-outlet difference.",
+  "_source_flow_comment": "The water-to-water SOURCE flow (Table 4, liquid heat source, volume (mass) flow, footnote d: fixed source flow only) reads the existing flow widths above; there is no second pair of keys. Individual: flow_instantaneous_pct (H +/-2.5 %, equilibrium and evaluation reuse H; S +/-2.5 %). Mean: mean_flow_pct (H +/-1 %, equilibrium and evaluation reuse H; S +/-2.5 %). D has no flow key and stays n/a. Deviation in % of the set source_flow_set_value from the profile (unit_config.resolve_source_flow: water_water and source_flow_mode fixed only). source_flow_type volume reads the column volume flow_source (m3/h); mass reads mass flow_source (kg/s). Never the sink flow_set_value or the sink columns. Heating and cooling rows alike.",
   "delta_cop_pct": 2.5,
   "delta_cop_slice_min": 5,
   "intervals": {
@@ -12,12 +15,15 @@
       "db_k": 1.0,
       "wb_k": 1.0,
       "flow_instantaneous_pct": 2.5,
+      "dp_instantaneous_pct": 10.0,
       "dtreturn_k": 0.5,
       "mean_db_k": 0.3,
       "mean_wb_k": 0.4,
       "mean_dtreturn_k": 0.3,
       "mean_flow_pct": 1.0,
-      "mean_db_minus_wb_k": 0.6
+      "mean_db_minus_wb_k": 0.6,
+      "tin_source_k": 0.5,
+      "mean_tin_source_k": 0.2
     },
     "equilibrium": { "dtreturn_k": 0.5 },
     "evaluation": { "dtreturn_k": 0.5 },
@@ -36,7 +42,9 @@
       "mean_wb_k": 0.6,
       "mean_flow_pct": 2.5,
       "db_minus_wb_k": 0.6,
-      "mean_db_minus_wb_k": 0.6
+      "mean_db_minus_wb_k": 0.6,
+      "tin_source_k": 0.5,
+      "mean_tin_source_k": 0.5
     }
   }
 }

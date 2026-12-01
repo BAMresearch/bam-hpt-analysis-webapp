@@ -722,7 +722,7 @@ def save_profile(profile: Dict[str, Any], destination: str = 'local',
         loaded = _read_json(path, default={})
         if isinstance(loaded, dict):
             existing = loaded
-    for key in clear_keys or ():
+    for key in tuple(clear_keys or ()) + RETIRED_PROFILE_KEYS:
         existing.pop(key, None)
         to_save.pop(key, None)
     existing.update(to_save)
@@ -817,6 +817,40 @@ def resolve_buh_cap(file_name: Optional[str],
     print(f'WARNING: {msg}')
     warnings.warn(msg)
     return None, 'missing'
+
+
+DP_SET_KEY = 'dp_set_bar'
+DP_COOLING_SET_KEY = 'dp_cooling_set_bar'
+DP_SOURCE_SET_KEY = 'dp_source_set_bar'
+# Profile keys that are no longer part of a profile. Saving removes them from the
+# stored JSON; nothing reads or converts their value.
+RETIRED_PROFILE_KEYS = ('dp_set_pa',)
+
+
+def resolve_dp_set_bar(profile: Optional[Dict[str, Any]],
+                       key: str = DP_SET_KEY) -> Optional[float]:
+    """Pressure-difference set in bar, or None when the profile has none.
+
+    ``dp_set_bar`` is the heating / hybrid sink set, ``dp_cooling_set_bar`` the
+    cooling sink set and ``dp_source_set_bar`` the water-to-water source set
+    (pass the key). All are bar, the unit of the stored sheet columns
+    ``Pressure difference`` and ``Pressure difference_source`` (import writes
+    kPa × 0.01). The number is used as typed: nothing is scaled. This is not
+    ``dpfix`` on a results row: that column is a yes/no flag and is never read
+    here.
+    """
+    if not profile:
+        return None
+    raw = profile.get(key)
+    if raw in (None, ''):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
 
 
 def resolve_flow_set(file_name: Optional[str] = None,

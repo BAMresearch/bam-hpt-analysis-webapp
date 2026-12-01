@@ -927,9 +927,11 @@
     tr.className = 'clock-row';
     tr.dataset.rowid = rid;
 
-    var lengthsTxt = _clockLengths
-      ? ('buffer ' + _clockLengths.buffer_min + ' min · equilibrium ' + _clockLengths.eq_min
-         + ' min · evaluation ' + _clockLengths.eval_min + ' min')
+    // This row's own pair (water-to-water 30 / 35, cooling 60 / 35, else 60 / 70).
+    var rowLengths = pr.lengths || _clockLengths;
+    var lengthsTxt = rowLengths
+      ? ('buffer ' + rowLengths.buffer_min + ' min · equilibrium ' + rowLengths.eq_min
+         + ' min · evaluation ' + rowLengths.eval_min + ' min')
       : '';
 
     var html =
@@ -949,10 +951,10 @@
             '<option value="h"'+(pr.begins_in==='h'?' selected':'')+'>H</option>'+
           '</select></div>'+
         '<div class="col-auto"><label class="mb-0 small-help">pelec_transition_time (s)</label>'+
-          numInput('ck-trans', pr.transition_time, 'The interior power drop or rise. Moving it rebuilds D/S, H and any locked eq/eval.')+
+          numInput('ck-trans', pr.transition_time, 'The interior power drop or rise. Moving it rebuilds D/S and H, and a locked eq/eval that is not saved yet. A saved, locked eq/eval keeps its times.')+
           '</div>'+
         '<div class="col-auto"><label class="mb-0 small-help">D / S end (s)</label>'+
-          numInput('ck-dsend', ds ? ds.end_time : null, 'Buffer end. Moving it rebuilds H and any locked eq/eval.')+
+          numInput('ck-dsend', ds ? ds.end_time : null, 'Buffer end. Moving it rebuilds H, and a locked eq/eval that is not saved yet. A saved, locked eq/eval keeps its times.')+
           '</div>')+
         '<div class="col-auto pb-1">'+
           '<button class="btn btn-outline-secondary btn-sm ck-reset" type="button" title="Drop my edits and derive this row again from the stored data">reset</button> '+
