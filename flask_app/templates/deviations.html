@@ -1178,9 +1178,9 @@
                     // the parent limits stay on it as dashed lines.
                     let plotHtml = '<div class="deviation-plots">';
                     if (response.band_mode === 'interval') {
-                        plotHtml += '<p class="text-muted small mb-3"><i class="fas fa-info-circle"></i> Filled band = draft <em>interval individual</em> widths, stepped at the saved guideline clocks (DB \u00b15 / \u00b11 / \u00b12 K on D / H / S, dTreturn \u00b12 / \u00b10.5 / \u00b11 K, flow \u00b12.5 % on H and S). Dashed lines are the parent / full-cycle limits the Deviations table scores. Shading marks D/S, H, equilibrium and evaluation. Tsup is the mean \u00b10.5 K check and never steps.</p>';
+                        plotHtml += '<p class="text-muted small mb-3"><i class="fas fa-info-circle"></i> Filled band = draft <em>interval individual</em> widths, stepped at the saved guideline clocks (DB \u00b15 / \u00b11 / \u00b12 K on D / H / S, dTreturn \u00b12 / \u00b10.5 / \u00b11 K, flow \u00b12.5 % on H and S). Dashed lines are the parent / full-cycle limits the Deviations table scores. Shading marks D/S, H, equilibrium and evaluation. Tsup is the mean \u00b10.5 K check and never steps. Capacity, like Tsup, is the mean check: its fill never steps.</p>';
                     } else {
-                        plotHtml += '<p class="text-muted small mb-3"><i class="fas fa-info-circle"></i> Filled band = parent / full-cycle limits, the widths behind the Deviations table. Save guideline clocks on Cycle Extract to step the band by interval.</p>';
+                        plotHtml += '<p class="text-muted small mb-3"><i class="fas fa-info-circle"></i> Filled band = parent / full-cycle limits, the widths behind the Deviations table. Save guideline clocks on Cycle Extract to step the band by interval. Capacity, like Tsup, is the mean check: its fill never steps.</p>';
                     }
 
                     // 1. Outdoor DB/WB (air-source only; omitted for water-to-water)
@@ -1195,6 +1195,21 @@
                         plotHtml += '</div>';
                     }
 
+                    // 1b. DB − WB against its 1 K target (air-source heating, wet-bulb = dry-bulb − 1 K only).
+                    // Fill on S samples only; H window and Eval carry the mean band and the mean line.
+                    if (response.image_db_minus_wb) {
+                        plotHtml += '<div class="mb-4">';
+                        plotHtml += '<h5 class="mb-2">DB − WB (target 1 K)</h5>';
+                        plotHtml += `<img src="${response.image_db_minus_wb}" alt="DB minus WB" class="img-fluid" style="width:100%; max-width:100%;">`;
+                        plotHtml += '<p class="text-muted small mt-1"><i class="fas fa-info-circle"></i> Filled band on S = S individual band (width in the legend). Hatched band on the saved H window = H mean band; on Eval = Eval mean band (H width). The solid line in each is the mean over that span. No parent band: Table 4 gives none for this difference.'
+                            + (response.db_minus_wb_message ? ' ' + response.db_minus_wb_message + '.' : '') + '</p>';
+                        plotHtml += '</div>';
+                    } else {
+                        plotHtml += '<div class="alert alert-info mt-3">';
+                        plotHtml += '<i class="fas fa-info-circle"></i> DB − WB plot not shown: ' + (response.db_minus_wb_message || 'not applicable for this unit');
+                        plotHtml += '</div>';
+                    }
+
                     // 2. Tsup - the mean check, never a stepped sample band
                     if (response.image_tsup) {
                         plotHtml += '<div class="mb-4">';
@@ -1204,6 +1219,22 @@
                     } else {
                         plotHtml += '<div class="alert alert-info mt-3">';
                         plotHtml += '<i class="fas fa-info-circle"></i> Tsup plot not available (T_supply column not found in data).';
+                        plotHtml += '</div>';
+                    }
+
+                    // 2b. Capacity - the mean check, heating or cooling per row; never steps
+                    const capTitle = response.capacity_kind === 'cooling' ? 'Cooling capacity (mean)' : 'Heating capacity (mean)';
+                    if (response.image_capacity) {
+                        plotHtml += '<div class="mb-4">';
+                        plotHtml += '<h5 class="mb-2">' + capTitle + '</h5>';
+                        plotHtml += `<img src="${response.image_capacity}" alt="${capTitle}" class="img-fluid" style="width:100%; max-width:100%;">`;
+                        if (response.capacity_message) {
+                            plotHtml += '<p class="text-muted small mt-1"><i class="fas fa-info-circle"></i> No band: ' + response.capacity_message + '</p>';
+                        }
+                        plotHtml += '</div>';
+                    } else {
+                        plotHtml += '<div class="alert alert-info mt-3">';
+                        plotHtml += '<i class="fas fa-info-circle"></i> ' + capTitle + ' plot not shown: ' + (response.capacity_message || 'no capacity series');
                         plotHtml += '</div>';
                     }
 
@@ -1233,6 +1264,22 @@
                     } else if (response.flow_message) {
                         plotHtml += '<div class="alert alert-info mt-3">';
                         plotHtml += '<i class="fas fa-info-circle"></i> Flow plot not shown: ' + response.flow_message;
+                        plotHtml += '</div>';
+                    }
+
+                    // 5. Voltage - after flow: individual ±4 % of the 230 V set, stepped on H, D and S.
+                    // Plot only: the Deviations table has no voltage verdict (Table 4 whole-acquisition cell is blank).
+                    if (response.image_voltage) {
+                        plotHtml += '<div class="mb-4">';
+                        plotHtml += '<h5 class="mb-2">Voltage</h5>';
+                        plotHtml += `<img src="${response.image_voltage}" alt="Voltage" class="img-fluid" style="width:100%; max-width:100%;">`;
+                        if (response.voltage_message) {
+                            plotHtml += '<div class="small text-muted">' + response.voltage_message + '</div>';
+                        }
+                        plotHtml += '</div>';
+                    } else if (response.voltage_message) {
+                        plotHtml += '<div class="alert alert-info mt-3">';
+                        plotHtml += '<i class="fas fa-info-circle"></i> Voltage plot not shown: ' + response.voltage_message;
                         plotHtml += '</div>';
                     }
 
