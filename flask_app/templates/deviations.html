@@ -190,6 +190,13 @@
     #selectAllCheckbox {
         cursor: pointer;
     }
+
+    /* Applied-load editor in the Test Condition cell. */
+    .applied-editor { display: block; margin-top: 4px; }
+    .applied-editor > summary { cursor: pointer; white-space: nowrap; }
+    .applied-editor .applied-form { min-width: 190px; padding: 4px 0; white-space: normal; }
+    .applied-editor .applied-form label { display: block; }
+    .applied-editor .ap-info { line-height: 1.3; }
 </style>
 {% endblock %}
 
@@ -274,6 +281,10 @@
                     <a href="{{ url_for('guideline_windows') }}">Guideline Windows</a> and
                     <a href="{{ url_for('period_statistics') }}">Period Statistics</a>, not here.
                     Bands are changed in the committed JSON files (User Guide &sect;10), not on this page.
+                </p>
+                <p class="text-muted small mb-1">
+                    An applied load for one test is entered on the row (Test Condition cell); the
+                    profiles and the condition set are unchanged.
                 </p>
                 <p class="text-muted small mb-0">
                     Mean DB, mean WB and mean flow are shown as plain numbers: the draft defines no
@@ -570,7 +581,8 @@
                             <span class="text-muted">-</span>
                         {% endif %}
                     </td>
-                    <td title="Test condition {{ entry.test_condition or '-' }}{% if entry.test_condition %} — climate / application {{ entry.climate_label }} / {{ entry.application_label }}{% if not entry.slice_from_entry %} (resolved from the unit profile or the condition-set default){% endif %}. That slice is what every setpoint below was read from.{% else %} — no test condition is stored for this entry, so no setpoint can be resolved.{% endif %}">
+                    <td title="Test condition {{ entry.test_condition or '-' }}{% if entry.test_condition %} — climate / application {{ entry.climate_label }} / {{ entry.application_label }}{% if not entry.slice_from_entry %} (resolved from the unit profile or the condition-set default){% endif %}. That slice is what every setpoint below was read from.{% else %} — no test condition is stored for this entry, so no setpoint can be resolved.{% endif %}"
+                        data-filter-text="{{ entry.test_condition or '-' }}{% if entry.hybrid_method %} {{ entry.hybrid_method }}{% endif %}{% if entry.applied %} applied{% endif %}">
                         {% if entry.test_condition %}
                             <span class="badge badge-primary">{{ entry.test_condition }}</span>
                         {% else %}
@@ -579,18 +591,49 @@
                         {% if entry.hybrid_method %}
                             <span class="badge badge-light border" title="Hybrid test method, stored on the file. Not scored.">{{ entry.hybrid_method }}</span>
                         {% endif %}
+                        {% if entry.applied %}
+                            <span class="badge badge-warning applied-mark" title="Applied setpoint on this row, not the EN 14825 letter point: supply, mean and capacity are compared with what the lab ran. A green cell here does not mean the letter point was met.">applied</span>
+                        {% endif %}
+                        {% if entry.applied_editable and (entry.test_condition or entry.dev_test_condition or entry.test_cond) %}
+                            {#- Applied load for this one test. Empty load = the letter. Supply
+                                empty = the prefill. Part load and mean are read back from the
+                                server (the same helper the coloured cells use), never computed here. -#}
+                            <details class="applied-editor" data-rowid="{{ entry.rowid }}">
+                                <summary class="small text-muted">{% if entry.applied %}Applied{% if entry.applied.load_kw is not none %} {{ "%.2f"|format(entry.applied.load_kw) }} kW{% endif %}{% else %}Applied load{% endif %}</summary>
+                                <div class="applied-form">
+                                    <label class="small mb-1">Applied load (kW)
+                                        <input type="text" inputmode="decimal" class="form-control form-control-sm ap-load"
+                                               value="{{ entry.applied_load_kw if entry.applied_load_kw is not none else '' }}"
+                                               placeholder="empty = letter"
+                                               title="The load the lab ran for this test. Empty = the letter's EN 14825 load.">
+                                    </label>
+                                    <label class="small mb-1">Supply (°C)
+                                        <input type="text" inputmode="decimal" class="form-control form-control-sm ap-tsup"
+                                               value="{{ entry.applied_tsup_c if entry.applied_tsup_c is not none else '' }}"
+                                               placeholder="prefill"
+                                               title="Empty = the prefill shown in grey. Type the lab's value to replace it.">
+                                    </label>
+                                    <div class="small text-muted ap-info">Open to load the part load and mean.</div>
+                                    <div class="mt-1">
+                                        <button type="button" class="btn btn-sm btn-primary ap-save">Save</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary ap-clear" title="Empty both fields and save: the row goes back to the letter.">Clear</button>
+                                    </div>
+                                    <div class="small text-danger ap-error"></div>
+                                </div>
+                            </details>
+                        {% endif %}
                     </td>
                     {#- Mean DB / WB / flow: plain numbers. The draft defines no full-cycle
                         band for them, so a colour here would invent a check. The hover
                         names the set that was subtracted. -#}
-                    <td title="{% if entry.mean_db_deviation is not none %}Cycle mean dry-bulb minus the set {{ entry.db_setpoint }} °C. {{ DEV_NO_FULL_CYCLE_PD }}{% elif entry.db_setpoint is not none %}Set {{ entry.db_setpoint }} °C — no cycle mean dry-bulb is stored for this entry.{% else %}No dry-bulb set for this test condition.{% endif %}">
+                    <td title="{% if entry.mean_db_deviation is not none %}Cycle mean dry-bulb {% if entry.measured_db is not none %}{{ "%.2f"|format(entry.measured_db) }} °C, {% endif %}set {{ entry.db_setpoint }} °C, deviation {{ "%+.2f"|format(entry.mean_db_deviation) }} K. {{ DEV_NO_FULL_CYCLE_PD }}{% elif entry.db_setpoint is not none %}Set {{ entry.db_setpoint }} °C — no cycle mean dry-bulb is stored for this entry.{% else %}No dry-bulb set for this test condition.{% endif %}">
                         {% if entry.mean_db_deviation is not none %}
                             {{ "%+.2f"|format(entry.mean_db_deviation) }}
                         {% else %}
                             <span class="text-muted">-</span>
                         {% endif %}
                     </td>
-                    <td title="{% if entry.mean_wb_deviation is not none %}Cycle mean wet-bulb minus the set {{ entry.wb_setpoint }} °C. {{ DEV_NO_FULL_CYCLE_PD }}{% elif entry.wb_setpoint is not none %}Set {{ entry.wb_setpoint }} °C — no cycle mean wet-bulb is stored for this entry.{% else %}No wet-bulb set for this test condition.{% endif %}">
+                    <td title="{% if entry.mean_wb_deviation is not none %}Cycle mean wet-bulb {% if entry.measured_wb is not none %}{{ "%.2f"|format(entry.measured_wb) }} °C, {% endif %}set {{ entry.wb_setpoint }} °C, deviation {{ "%+.2f"|format(entry.mean_wb_deviation) }} K. {{ DEV_NO_FULL_CYCLE_PD }}{% elif entry.wb_setpoint is not none %}Set {{ entry.wb_setpoint }} °C — no cycle mean wet-bulb is stored for this entry.{% else %}No wet-bulb set for this test condition.{% endif %}">
                         {% if entry.mean_wb_deviation is not none %}
                             {{ "%+.2f"|format(entry.mean_wb_deviation) }}
                         {% else %}
@@ -601,7 +644,7 @@
                         page still colours. Green inside the band, red outside, no yellow
                         and no half-limit step — the same reading as Period Statistics. -#}
                     {% set tsup_limit = deviations.get('mean_tsup_k', 0.5) %}
-                    <td title="{% if entry.mean_tsup_deviation is not none %}Cycle mean supply temperature minus the set {{ entry.tsup_setpoint }} °C, band ±{{ "%g"|format(tsup_limit|float) }} K.{% elif entry.tsup_setpoint is not none %}Set {{ entry.tsup_setpoint }} °C, band ±{{ "%g"|format(tsup_limit|float) }} K — no cycle mean supply temperature is stored for this entry.{% else %}No supply set for this test condition.{% endif %}">
+                    <td title="{% if entry.applied_hover.tsup %}{{ entry.applied_hover.tsup }}. {% endif %}{% if entry.mean_tsup_deviation is not none %}Cycle mean supply temperature {% if entry.measured_tsup is not none %}{{ "%.2f"|format(entry.measured_tsup) }} °C, {% endif %}{% if entry.applied and entry.applied.tsup_source in ('typed', 'prefill') %}applied supply{% else %}set{% endif %} {{ entry.tsup_setpoint }} °C, deviation {{ "%+.2f"|format(entry.mean_tsup_deviation) }} K, band ±{{ "%g"|format(tsup_limit|float) }} K.{% elif entry.tsup_setpoint is not none %}Set {{ entry.tsup_setpoint }} °C, band ±{{ "%g"|format(tsup_limit|float) }} K — no cycle mean supply temperature is stored for this entry.{% else %}No supply set for this test condition.{% endif %}">
                         {% if entry.mean_tsup_deviation is not none %}
                             {% if (entry.mean_tsup_deviation|abs) > tsup_limit %}<span class="badge-violation">{% else %}<span class="badge-good">{% endif %}
                             {{ "%+.2f"|format(entry.mean_tsup_deviation) }}</span>
@@ -610,7 +653,7 @@
                         {% endif %}
                     </td>
                     {% set tmean_limit = deviations.get('mean_tmean_k', 0.5) %}
-                    <td title="{% if entry.mean_tmean_deviation is not none %}Cycle mean of T_mean_log minus the ecodesign Table 3 mean {{ entry.tmean_setpoint }} °C, band ±{{ "%g"|format(tmean_limit|float) }} K.{% elif not entry.tmean_is_variable_flow %}Not variable flow — the Table 3 mean is only required to be held when the flow is variable. This entry is judged on Tsup.{% elif entry.tmean_setpoint is none %}No Table 3 mean for this test condition, climate and application.{% else %}Set {{ entry.tmean_setpoint }} °C — T_mean_log is not calculated for this cycle yet.{% endif %}">
+                    <td title="{% if entry.applied_hover.tmean %}{{ entry.applied_hover.tmean }}. {% endif %}{% if entry.mean_tmean_deviation is not none %}Cycle mean of T_mean_log {% if entry.measured_tmean is not none %}{{ "%.2f"|format(entry.measured_tmean) }} °C, {% endif %}{% if entry.applied and entry.applied.tmean_rule == 'log_mean' %}applied mean{% else %}ecodesign Table 3 mean{% endif %} {{ entry.tmean_setpoint }} °C, deviation {{ "%+.2f"|format(entry.mean_tmean_deviation) }} K, band ±{{ "%g"|format(tmean_limit|float) }} K.{% elif not entry.tmean_is_variable_flow %}Not variable flow — the Table 3 mean is only required to be held when the flow is variable. This entry is judged on Tsup.{% elif entry.tmean_setpoint is none %}No Table 3 mean for this test condition, climate and application.{% else %}Set {{ entry.tmean_setpoint }} °C — T_mean_log is not calculated for this cycle yet.{% endif %}">
                         {% if entry.mean_tmean_deviation is not none %}
                             {% if (entry.mean_tmean_deviation|abs) > tmean_limit %}<span class="badge-violation">{% else %}<span class="badge-good">{% endif %}
                             {{ "%+.2f"|format(entry.mean_tmean_deviation) }}</span>
@@ -620,15 +663,16 @@
                             <span class="text-muted">-</span>
                         {% endif %}
                     </td>
-                    <td title="{% if entry.qset_kw is not none %}Cycle mean heating capacity minus Qset {{ "%.2f"|format(entry.qset_kw) }} kW.{% elif entry.qset_reason %}No Qset — {{ entry.qset_reason }}.{% else %}No Qset — Pdesign is not configured for this unit.{% endif %}">
+                    {% set q_limit = deviations.get('mean_q_band_pct', 5) %}
+                    {% set q_ref_name = 'applied load' if (entry.applied and entry.applied.q_set is not none) else 'Qset' %}
+                    <td title="{% if entry.applied_hover.q %}{{ entry.applied_hover.q }}. {% endif %}{% if entry.qset_kw is not none and entry.mean_q_dev_kw is not none %}Cycle mean heating capacity {% if entry.measured_q is not none %}{{ "%.3f"|format(entry.measured_q) }} kW, {% endif %}{{ q_ref_name }} {{ "%.3f"|format(entry.qset_kw) }} kW, deviation {{ "%+.3f"|format(entry.mean_q_dev_kw) }} kW, band ±{{ "%g"|format(q_limit|float) }} % of {{ q_ref_name }}.{% elif entry.qset_kw is not none %}Cycle mean heating capacity minus {{ q_ref_name }} {{ "%.2f"|format(entry.qset_kw) }} kW.{% elif entry.qset_reason %}No Qset — {{ entry.qset_reason }}.{% else %}No Qset — Pdesign is not configured for this unit.{% endif %}">
                         {% if entry.mean_q_dev_kw is not none %}
                             {{ "%+.3f"|format(entry.mean_q_dev_kw) }}
                         {% else %}
                             <span class="text-muted">-</span>
                         {% endif %}
                     </td>
-                    {% set q_limit = deviations.get('mean_q_band_pct', 5) %}
-                    <td title="{% if entry.qset_kw is not none %}Per cent of Qset {{ "%.2f"|format(entry.qset_kw) }} kW, band ±{{ "%g"|format(q_limit|float) }} %.{% elif entry.qset_reason %}No Qset — {{ entry.qset_reason }}.{% else %}No Qset — Pdesign is not configured for this unit.{% endif %}">
+                    <td title="{% if entry.applied_hover.q %}{{ entry.applied_hover.q }}. {% endif %}{% if entry.qset_kw is not none and entry.mean_q_dev_pct is not none %}Cycle mean heating capacity {% if entry.measured_q is not none %}{{ "%.3f"|format(entry.measured_q) }} kW, {% endif %}{{ q_ref_name }} {{ "%.3f"|format(entry.qset_kw) }} kW, deviation {{ "%+.2f"|format(entry.mean_q_dev_pct) }} %, band ±{{ "%g"|format(q_limit|float) }} %.{% elif entry.qset_kw is not none %}Per cent of {{ q_ref_name }} {{ "%.2f"|format(entry.qset_kw) }} kW, band ±{{ "%g"|format(q_limit|float) }} %.{% elif entry.qset_reason %}No Qset — {{ entry.qset_reason }}.{% else %}No Qset — Pdesign is not configured for this unit.{% endif %}">
                         {% if entry.mean_q_dev_pct is not none %}
                             {% if (entry.mean_q_dev_pct|abs) > q_limit %}<span class="badge-violation">{% else %}<span class="badge-good">{% endif %}
                             {{ "%+.2f"|format(entry.mean_q_dev_pct) }}%</span>
@@ -651,7 +695,7 @@
                             <span class="text-muted">-</span>
                         {% endif %}
                     </td>
-                    <td title="{% if entry.tmean_is_variable_flow %}Variable flow — no flow set to hold. This entry is judged on Tmean / Tsup.{% elif entry.flow_setpoint_display %}Cycle mean flow against the set {{ entry.flow_setpoint_display }}. {{ DEV_NO_FULL_CYCLE_PD }}{% else %}No flow set is configured for this unit.{% endif %}">
+                    <td title="{% if entry.tmean_is_variable_flow %}Variable flow — no flow set to hold. This entry is judged on Tmean / Tsup.{% elif entry.flow_setpoint_display and entry.mean_flow_dev_pct is not none %}Cycle mean flow {% if entry.measured_flow is not none %}{{ "%.3f"|format(entry.measured_flow) }} {{ entry.measured_flow_unit }}, {% endif %}set {{ entry.flow_setpoint_display }}, deviation {{ "%+.2f"|format(entry.mean_flow_dev_pct) }} %. {{ DEV_NO_FULL_CYCLE_PD }}{% elif entry.flow_setpoint_display %}Cycle mean flow against the set {{ entry.flow_setpoint_display }}. {{ DEV_NO_FULL_CYCLE_PD }}{% else %}No flow set is configured for this unit.{% endif %}">
                         {% if entry.tmean_is_variable_flow %}
                             <span class="text-muted">n/a (variable flow)</span>
                         {% elif entry.mean_flow_dev_pct is not none %}
@@ -838,7 +882,9 @@
                 
                 let columnIndex = parseInt($(this).data('column'));
                 let cell = row.find('td').eq(columnIndex);
-                let cellText = cell.text().trim();
+                // A cell with an editor inside filters on its plain label only.
+                let filterAttr = cell.attr('data-filter-text');
+                let cellText = (filterAttr !== undefined ? filterAttr : cell.text()).trim();
                 let cellTextLower = cellText.toLowerCase();
                 let filterValueLower = filterValue.toLowerCase();
                 
@@ -1372,6 +1418,90 @@
     $(document).on('click', '.update-dev-btn', function() {
         const statKey = $(this).data('stat');
         updateDeviationStat(statKey);
+    });
+
+    // ---- Applied-load editor (Test Condition cell) ----
+    // Every number shown here comes back from /api/applied_setpoint, which reads
+    // the same helper the coloured cells use. Nothing is computed on this page.
+    function apFmt(v, n) { return (v === null || v === undefined) ? '–' : Number(v).toFixed(n); }
+
+    function apRender(box, d) {
+        const info = box.querySelector('.ap-info');
+        const tsupIn = box.querySelector('.ap-tsup');
+        if (d.tsup_prefill !== null && d.tsup_prefill !== undefined) {
+            tsupIn.placeholder = apFmt(d.tsup_prefill, 2) + ' (prefill)';
+        } else {
+            tsupIn.placeholder = 'no letter supply';
+        }
+        const lines = [];
+        const plc = (d.plc_applied !== null && d.plc_applied !== undefined)
+            ? 'Part-load ratio ' + apFmt(d.plc_applied, 3) + ' (letter ' + apFmt(d.plc_letter, 3) + ')'
+            : 'Part-load ratio: letter ' + apFmt(d.plc_letter, 3);
+        lines.push(plc);
+        lines.push('Capacity reference ' + apFmt(d.q_set, 2) + ' kW'
+                   + (d.active && d.q_set !== d.letter_q_set ? ' (letter ' + apFmt(d.letter_q_set, 2) + ' kW)' : ''));
+        lines.push('Supply reference ' + apFmt(d.tsup, 2) + ' °C'
+                   + (d.tsup_source === 'typed' ? ' (typed)' : d.tsup_source === 'prefill' ? ' (prefill)' : ' (letter)'));
+        if (!d.variable_flow) {
+            lines.push('Mean setpoint: not used (fixed flow)');
+        } else {
+            lines.push('Mean setpoint ' + apFmt(d.tmean, 2) + ' °C'
+                       + (d.tmean_rule === 'log_mean' ? ' (log mean)' : ' (letter)'));
+        }
+        info.innerHTML = '';
+        lines.forEach(function (t) { const div = document.createElement('div'); div.textContent = t; info.appendChild(div); });
+    }
+
+    async function apRequest(box, save) {
+        const err = box.querySelector('.ap-error');
+        err.textContent = '';
+        const body = {
+            rowid: box.dataset.rowid,
+            applied_load_kw: box.querySelector('.ap-load').value,
+            applied_tsup_c: box.querySelector('.ap-tsup').value,
+            save: !!save
+        };
+        try {
+            const resp = await fetch('/api/applied_setpoint', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body)
+            });
+            const d = await resp.json();
+            if (!d.success) { err.textContent = d.message || 'Could not read the references.'; return null; }
+            apRender(box, d);
+            return d;
+        } catch (e) {
+            err.textContent = 'Request failed: ' + (e.message || e);
+            return null;
+        }
+    }
+
+    let apTimer = null;
+    document.addEventListener('toggle', function (ev) {
+        const box = ev.target;
+        if (box.classList && box.classList.contains('applied-editor') && box.open) { apRequest(box, false); }
+    }, true);
+    $(document).on('input', '.applied-editor .ap-load, .applied-editor .ap-tsup', function () {
+        const box = this.closest('.applied-editor');
+        clearTimeout(apTimer);
+        apTimer = setTimeout(function () { apRequest(box, false); }, 350);
+    });
+    $(document).on('click', '.applied-editor .ap-save', async function () {
+        const box = this.closest('.applied-editor');
+        this.disabled = true;
+        const d = await apRequest(box, true);
+        this.disabled = false;
+        if (d && d.saved) { location.reload(); }
+    });
+    $(document).on('click', '.applied-editor .ap-clear', async function () {
+        const box = this.closest('.applied-editor');
+        box.querySelector('.ap-load').value = '';
+        box.querySelector('.ap-tsup').value = '';
+        this.disabled = true;
+        const d = await apRequest(box, true);
+        this.disabled = false;
+        if (d && d.saved) { location.reload(); }
     });
 </script>
 {% endblock %}

@@ -7840,15 +7840,18 @@ def _entry_heating_flow_not_set(entry_dict):
 
 
 # Pressure difference, sink ('dp') and water-to-water source ('dps'). Both
-# stored columns are bar (import writes the template's kPa × 0.01), and both
-# profile sets are bar, so samples and set are compared as they are: no scaling.
+# stored columns are bar (import writes the template's kPa × 0.01). There is no
+# pressure-difference set: Table 4's ±10 % is each sample's deviation from the
+# mean |Δp| of the same window (H, equilibrium and Eval each their own mean).
+# The profile keys dp_set_lt_bar / dp_set_bar / dp_set_ht_bar,
+# dp_source_lt_bar / dp_source_set_bar / dp_source_ht_bar and
+# dp_cooling_set_bar / dp_cooling_ht_bar are never read; old profiles may
+# still hold them.
 DP_SINK_COLUMN = 'Pressure difference'
 DP_SOURCE_COLUMN = 'Pressure difference_source'
 DP_COLUMNS = {'dp': DP_SINK_COLUMN, 'dps': DP_SOURCE_COLUMN}
-DP_NO_SOURCE_SET = 'no source pressure-difference set for this unit'
-DP_NO_COOLING_SET = 'no cooling pressure-difference set for this unit (dp_cooling_set_bar)'
-DP_NO_COOLING_HT_SET = 'no HT cooling pressure-difference set for this unit (dp_cooling_ht_bar)'
 DP_NOT_WATER_WATER = 'not a water-to-water unit — there is no source pressure difference'
+DP_MEAN_ZERO = 'the window mean |Δp| is 0 bar — no ±% band around it'
 
 
 def _entry_profile_or_none(entry):
@@ -7864,59 +7867,35 @@ def _entry_profile_or_none(entry):
     return profile
 
 
-def _entry_dp_set_bar(entry):
-    """``(set_bar or None, reason)`` for the sink pressure-difference check.
+def _entry_dp_scored(entry):
+    """``(True, '')`` when the sink pressure difference is scored, else ``(None, reason)``.
 
-    Both sets are bar, the unit of the stored column ``Pressure difference``.
-    A heating or hybrid row uses ``dp_set_bar``, read only when ``flow_mode`` is
-    fixed; it never reads the cooling set. A cooling row uses
-    ``dp_cooling_set_bar``, read only when ``cooling_flow_mode`` is fixed, or
-    per_test with the row's own ``flow_config`` treated as fixed
-    (``unit_config.cooling_row_flow_mode``); it never reads ``dp_set_bar``. A
-    row on ecodesign_cooling_18 (HT) reads ``dp_cooling_ht_bar`` only; empty
-    means no check, never the LT ``dp_cooling_set_bar``. A variable-flow row and a row with no set are
-    n/a with the reason. ``results.dpfix`` is not consulted.
+    Fixed flow only: a heating or hybrid row by ``flow_mode``, a cooling row by
+    ``cooling_flow_mode`` (per_test with the row's own ``flow_config``, see
+    ``unit_config.cooling_row_flow_mode``). No set is read: the reference is the
+    window's own mean |Δp|. ``results.dpfix`` is not consulted.
     """
     entry = entry or {}
-    profile = _entry_profile_or_none(entry)
     if _entry_is_cooling(entry):
+        profile = _entry_profile_or_none(entry)
         mode = unit_config.cooling_row_flow_mode(profile, entry.get('flow_config'))
         if mode == 'variable':
             return None, 'variable-flow test — pressure % is not scored'
         if mode != 'fixed':
             return None, 'no fixed cooling flow — pressure % is not scored'
-        if unit_config.is_cooling_18_condition_set(entry.get('condition_set_id')):
-            set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_COOLING_HT_SET_KEY)
-            return (set_bar, '') if set_bar is not None else (None, DP_NO_COOLING_HT_SET)
-        set_bar = unit_config.resolve_dp_set_bar(profile, unit_config.DP_COOLING_SET_KEY)
-        if set_bar is None:
-            return None, DP_NO_COOLING_SET
-        return set_bar, ''
+        return True, ''
     if _entry_is_variable_flow(entry):
         return None, 'variable-flow test — pressure % is not scored'
     if _entry_heating_flow_not_set(entry):
         return None, HEATING_FLOW_NOT_SET_DP_REASON
-    # Only the row's application: LT / HT read dp_set_<app>_bar alone; MT and a
-    # row with no application read dp_set_bar alone.
-    application = _entry_application(entry)
-    set_bar = unit_config.resolve_heating_dp_set_bar(profile, application)
-    if set_bar is None:
-        if unit_config.heating_app_own_only(profile, application):
-            return None, (f'no pressure-difference set for '
-                          f'{unit_config.heating_application(application)} on this unit')
-        return None, 'no pressure-difference set for this unit'
-    return set_bar, ''
+    return True, ''
 
 
-def _entry_dp_source_set_bar(entry):
-    """``(set_bar or None, reason)`` for the source pressure-difference check.
+def _entry_dp_source_scored(entry):
+    """``(True, '')`` when the source pressure difference is scored, else ``(None, reason)``.
 
     Water-to-water only, and only when the profile's ``source_flow_mode`` is
-    fixed. The set is in bar, the unit of the stored column
-    ``Pressure difference_source``, read through
-    ``unit_config.resolve_source_dp_set_bar``: an LT / HT row reads only
-    ``dp_source_<app>_bar`` (empty = no check); MT and no application read
-    only ``dp_source_set_bar``.
+    fixed. No set is read: the reference is the window's own mean |Δp| source.
     """
     profile = _entry_profile_or_none(entry)
     if str((profile or {}).get('unit_type') or '').strip() != 'water_water':
@@ -7926,14 +7905,7 @@ def _entry_dp_source_set_bar(entry):
         return None, 'variable source flow — source pressure % is not scored'
     if mode != 'fixed':
         return None, 'no fixed source flow — source pressure % is not scored'
-    application = _entry_application(entry)
-    set_bar = unit_config.resolve_source_dp_set_bar(profile, application)
-    if set_bar is None:
-        if unit_config.heating_app_own_only(profile, application):
-            return None, (f'no source pressure-difference set for '
-                          f'{unit_config.heating_application(application)} on this unit')
-        return None, DP_NO_SOURCE_SET
-    return set_bar, ''
+    return True, ''
 
 
 # Water-to-water source INLET temperature (Table 4, liquid heat source). The set
@@ -8083,16 +8055,16 @@ def _entry_source_flow_set(entry):
     return ft, fv, ''
 
 
-def _entry_dp_set_for(quantity, entry):
-    """``_entry_dp_set_bar`` for ``'dp'``, ``_entry_dp_source_set_bar`` for ``'dps'``."""
-    return _entry_dp_source_set_bar(entry) if quantity == 'dps' else _entry_dp_set_bar(entry)
+def _entry_dp_scored_for(quantity, entry):
+    """``_entry_dp_scored`` for ``'dp'``, ``_entry_dp_source_scored`` for ``'dps'``."""
+    return _entry_dp_source_scored(entry) if quantity == 'dps' else _entry_dp_scored(entry)
 
 
 def _dp_abs_series(frame, column=DP_SINK_COLUMN):
     """``|sample|`` of one pressure-difference column in bar, or None when absent.
 
-    The sign is dropped per sample so a negative sensor reading sits on the
-    same side of a positive set. This is a pressure difference, not an
+    The sign is dropped per sample, so a negative sensor reading counts by its
+    size against the window mean |Δp|. This is a pressure difference, not an
     absolute pressure. No unit conversion.
     """
     if frame is None or column not in getattr(frame, 'columns', []):
@@ -8100,21 +8072,29 @@ def _dp_abs_series(frame, column=DP_SINK_COLUMN):
     return pd.to_numeric(frame[column], errors='coerce').abs()
 
 
-def _dp_outside_pct(series, set_bar, half_pct, total):
-    """Share of samples whose |pressure difference| lies outside set ± half_pct %.
+def _dp_outside_pct(series, half_pct, total):
+    """``(share %, window mean bar)`` of |pressure difference| samples outside mean ± half_pct %.
 
-    Samples and set are both bar. NaN is neither in nor out. ``total`` is the
-    window length, matching the flow share. None when nothing valid was measured.
+    ``series`` is already |sample| in bar. The reference is the arithmetic mean
+    of the valid samples of this same window, not a set. NaN is neither in nor
+    out and is left out of the mean; ``total`` is the window length, matching
+    the flow share. ``(None, None)`` when nothing valid was measured,
+    ``(None, 0.0)`` when the mean is 0 bar (no band around it).
     """
-    if set_bar is None or half_pct is None or not total or series is None:
-        return None
+    if half_pct is None or not total or series is None:
+        return None, None
     s = pd.to_numeric(series, errors='coerce')
     if not _has_valid_points(s):
-        return None
-    lo = float(set_bar) * (1.0 - float(half_pct) / 100.0)
-    hi = float(set_bar) * (1.0 + float(half_pct) / 100.0)
+        return None, None
+    mean = float(s.mean())
+    if not np.isfinite(mean):
+        return None, None
+    if mean == 0:
+        return None, 0.0
+    lo = mean * (1.0 - float(half_pct) / 100.0)
+    hi = mean * (1.0 + float(half_pct) / 100.0)
     count = int(len(s[(s < lo) | (s > hi)]))
-    return count / float(total) * 100.0
+    return count / float(total) * 100.0, mean
 
 
 # Air-source capabilities: what every BAM/HPT unit was assumed to have before
@@ -9016,8 +8996,11 @@ def init_deviation_columns():
             'avg_t_mean_log': 'REAL',
             't_mean_from_avgs': 'REAL',
             'avg_dt_ln': 'REAL',
+            # Applied-load setpoints (analyst, per row). Never written by a
+            # recalculation; not dev_*, so a key change carries them over.
+            **APPLIED_SETPOINT_COLUMNS,
         }
-        
+
         for col_name, col_type in deviation_columns.items():
             if col_name not in columns:
                 try:
@@ -14170,6 +14153,8 @@ GUIDELINE_WINDOW_CSV_COLUMNS = [
     ('h_dp_pct', 'H_dp_pct'), ('eq_dp_pct', 'eq_dp_pct'), ('eval_dp_pct', 'eval_dp_pct'),
     ('h_dps_pct', 'H_dp_source_pct'), ('eq_dps_pct', 'eq_dp_source_pct'),
     ('eval_dps_pct', 'eval_dp_source_pct'),
+    # The window mean |Δp| each pressure % above was read against (±10 % of it).
+    ('h_dp_mean_bar', 'H_mean_abs_dp_bar'), ('h_dps_mean_bar', 'H_mean_abs_dp_source_bar'),
     ('h_tins_pct', 'H_T_in_source_pct'), ('eq_tins_pct', 'eq_T_in_source_pct'),
     ('eval_tins_pct', 'eval_T_in_source_pct'),
     ('h_volt_pct', 'H_voltage_pct'), ('eq_volt_pct', 'eq_voltage_pct'),
@@ -14189,8 +14174,6 @@ GUIDELINE_WINDOW_CSV_COLUMNS = [
     ('h_mean_dtreturn_k', 'H_mean_dTreturn_K'),
     ('h_mean_flow_pct', 'H_mean_flow_pct_of_set'),
     ('h_mean_sflow_pct', 'H_mean_source_flow_pct_of_set'),
-    ('h_mean_dp_pct', 'H_mean_dp_pct_of_set'),
-    ('h_mean_dps_pct', 'H_mean_dp_source_pct_of_set'),
     ('h_mean_tins_k', 'H_mean_T_in_source_K'),
     ('h_mean_volt_pct', 'H_mean_voltage_pct_of_set'),
     ('h_mean_dbwb_k', 'H_mean_DBminusWB_K'),
@@ -14198,16 +14181,12 @@ GUIDELINE_WINDOW_CSV_COLUMNS = [
     ('eq_mean_dtreturn_k', 'eq_mean_dTreturn_dev_K'),
     ('eq_mean_flow_pct', 'eq_mean_flow_dev_pct_of_set'),
     ('eq_mean_sflow_pct', 'eq_mean_source_flow_dev_pct_of_set'),
-    ('eq_mean_dp_pct', 'eq_mean_dp_dev_pct_of_set'),
-    ('eq_mean_dps_pct', 'eq_mean_dp_source_dev_pct_of_set'),
     ('eq_mean_tins_k', 'eq_mean_T_in_source_dev_K'),
     ('eq_mean_volt_pct', 'eq_mean_voltage_dev_pct_of_set'),
     ('eval_mean_db_k', 'eval_mean_DB_dev_K'), ('eval_mean_wb_k', 'eval_mean_WB_dev_K'),
     ('eval_mean_dtreturn_k', 'eval_mean_dTreturn_dev_K'),
     ('eval_mean_flow_pct', 'eval_mean_flow_dev_pct_of_set'),
     ('eval_mean_sflow_pct', 'eval_mean_source_flow_dev_pct_of_set'),
-    ('eval_mean_dp_pct', 'eval_mean_dp_dev_pct_of_set'),
-    ('eval_mean_dps_pct', 'eval_mean_dp_source_dev_pct_of_set'),
     ('eval_mean_tins_k', 'eval_mean_T_in_source_dev_K'),
     ('eval_mean_volt_pct', 'eval_mean_voltage_dev_pct_of_set'),
     ('d_mean_db_k', 'D_mean_DB_K'), ('d_mean_wb_k', 'D_mean_WB_K'),
@@ -14912,8 +14891,8 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
         # WB stays n/a. Flow scores against the cooling flow; the inlet and the
         # dry-bulb (cooling tdb_set) score with this interval's own width, except
         # on D, which is heating only (no ±2 K inlet, no ±5 K dry-bulb). The sink
-        # pressure difference scores against dp_cooling_set_bar (fixed cooling
-        # flow only; otherwise n/a with the reason from _entry_dp_set_bar).
+        # pressure difference scores against its own window mean (fixed cooling
+        # flow only; otherwise n/a with the reason from _entry_dp_scored).
         # The water-to-water source flow ('sflow') is Table 4's H or C cell and
         # is scored on a cooling row exactly as on a heating row. Voltage is
         # Table 4's Other row: the same 230 V set on heating and cooling.
@@ -15056,13 +15035,15 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
         if dq not in quantities:
             continue
         # Pressure difference, sink ('dp') or water-to-water source ('dps'). The
-        # stored column is bar and may be signed; the set is a positive bar
-        # value, so each sample is compared as an absolute value, unscaled.
-        # Fixed flow only. D and S do not ask for either.
+        # stored column is bar and may be signed, so each sample is taken as an
+        # absolute value, unscaled. There is no set: the reference is the mean
+        # |Δp| of this same window, and ``{dq}_mean`` carries that mean in bar
+        # so the page can show the band. Fixed flow only. D and S ask for neither.
         col = DP_COLUMNS[dq]
         half = _interval_spec_half(spec, 'dp_instantaneous_pct')
-        set_bar, why = _entry_dp_set_for(dq, entry)
+        _scored, why = _entry_dp_scored_for(dq, entry)
         frame = window_raw if (window_raw is not None and col in getattr(window_raw, 'columns', [])) else window_dev
+        out[f'{dq}_mean'] = (None, '')
         if half is None:
             out[dq] = (None, 'no pressure band is configured for this interval')
         elif why:
@@ -15075,9 +15056,14 @@ def _window_ds_band_pcts(df_dev, df_raw, spans, spec, entry, file_name, data_set
             out[dq] = (None, f'the sheet has no {col}')
         else:
             series = _dp_abs_series(frame, col)
-            pct = _dp_outside_pct(series, set_bar, half, len(frame))
-            out[dq] = ((_guideline_num(pct), '') if pct is not None
-                       else (None, 'no valid pressure samples in this window'))
+            pct, mean = _dp_outside_pct(series, half, len(frame))
+            out[f'{dq}_mean'] = (_guideline_num(mean), '')
+            if pct is not None:
+                out[dq] = (_guideline_num(pct), '')
+            elif mean == 0:
+                out[dq] = (None, DP_MEAN_ZERO)
+            else:
+                out[dq] = (None, 'no valid pressure samples in this window')
 
     if 'tins' in quantities:
         # Source inlet temperature, °C, each sample against the 10 °C set ±
@@ -15160,10 +15146,8 @@ MEAN_DEV_SPEC_KEYS = {
     'tsup': 'mean_tsup_k',
     'dtreturn': 'mean_dtreturn_k',
     'flow': 'mean_flow_pct',
-    # Table 4 has no mean cell for the pressure difference. The mean uses the
-    # individual ±10 %, sink ('dp') and water-to-water source ('dps') alike.
-    'dp': 'dp_instantaneous_pct',
-    'dps': 'dp_instantaneous_pct',
+    # No pressure difference here: Table 4 has no mean cell for it, and its
+    # individual ±10 % is read against the window mean itself.
     # Table 4 source inlet temperature mean: H ±0.2 K, S ±0.5 K.
     'tins': 'mean_tin_source_k',
     # Water-to-water source flow: the existing flow widths, H ±1 % (eq / Eval
@@ -15176,13 +15160,13 @@ MEAN_DEV_SPEC_KEYS = {
 # What each interval is allowed to score. A draft "—" cell is simply absent, so
 # a series that exists on the sheet cannot invent a number for it.
 MEAN_DEV_QUANTITIES = {
-    'H': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins', 'volt'),
+    'H': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'tins', 'volt'),
     'D': ('db', 'wb', 'volt'),
     'S': ('db', 'wb', 'flow', 'sflow', 'tins', 'volt'),
     # The stored equilibrium and evaluation spans: H's quantities, read with
     # H's mean half-widths and H's applicability rules (Guideline Windows only).
-    'EQ': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins', 'volt'),
-    'EVAL': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins', 'volt'),
+    'EQ': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'tins', 'volt'),
+    'EVAL': ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'tins', 'volt'),
 }
 # Row field per interval and quantity. The suffix names the unit, so a mean in K
 # can never be read as one of the individual shares in %.
@@ -15190,7 +15174,7 @@ MEAN_DEV_ROW_KEYS = {
     'H': {'db': 'h_mean_db_k', 'wb': 'h_mean_wb_k',
           'dtreturn': 'h_mean_dtreturn_k', 'flow': 'h_mean_flow_pct',
           'sflow': 'h_mean_sflow_pct',
-          'dp': 'h_mean_dp_pct', 'dps': 'h_mean_dps_pct', 'tins': 'h_mean_tins_k',
+          'tins': 'h_mean_tins_k',
           'volt': 'h_mean_volt_pct'},
     'D': {'db': 'd_mean_db_k', 'wb': 'd_mean_wb_k', 'volt': 'd_mean_volt_pct'},
     'S': {'db': 's_mean_db_k', 'wb': 's_mean_wb_k', 'flow': 's_mean_flow_pct',
@@ -15198,12 +15182,12 @@ MEAN_DEV_ROW_KEYS = {
     'EQ': {'db': 'eq_mean_db_k', 'wb': 'eq_mean_wb_k',
            'dtreturn': 'eq_mean_dtreturn_k', 'flow': 'eq_mean_flow_pct',
            'sflow': 'eq_mean_sflow_pct',
-           'dp': 'eq_mean_dp_pct', 'dps': 'eq_mean_dps_pct', 'tins': 'eq_mean_tins_k',
+           'tins': 'eq_mean_tins_k',
            'volt': 'eq_mean_volt_pct'},
     'EVAL': {'db': 'eval_mean_db_k', 'wb': 'eval_mean_wb_k',
              'dtreturn': 'eval_mean_dtreturn_k', 'flow': 'eval_mean_flow_pct',
              'sflow': 'eval_mean_sflow_pct',
-             'dp': 'eval_mean_dp_pct', 'dps': 'eval_mean_dps_pct', 'tins': 'eval_mean_tins_k',
+             'tins': 'eval_mean_tins_k',
              'volt': 'eval_mean_volt_pct'},
 }
 MEAN_DEV_REASON_KEYS = {'H': 'h_mean_reasons', 'D': 'd_mean_reasons', 'S': 's_mean_reasons',
@@ -15278,8 +15262,8 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
         # scores against the cooling flow, the mean inlet against this interval's
         # mean width (H ±0.3 K; D has none) and the mean dry-bulb against the
         # cooling tdb_set (H ±0.3 K, S ±0.6 K) — never on D, which is heating only.
-        keep = (('flow', 'sflow', 'dtreturn', 'dp', 'dps', 'volt') if interval == 'D'
-                else ('flow', 'sflow', 'dtreturn', 'db', 'dp', 'dps', 'volt'))
+        keep = (('flow', 'sflow', 'dtreturn', 'volt') if interval == 'D'
+                else ('flow', 'sflow', 'dtreturn', 'db', 'volt'))
         out = {k: (None, COOLING_DB_NO_D if (interval == 'D' and k == 'db')
                    else COOLING_WB_NOT_SCORED if k == 'wb'
                    else TIN_SOURCE_COOLING if k == 'tins' else COOLING_NOT_SCORED)
@@ -15434,32 +15418,6 @@ def _window_mean_devs(df_dev, df_raw, spans, spec, entry, file_name, quantities,
                 out['sflow'] = ((_guideline_num(100.0 * (mean - sfv) / sfv), '')
                                 if mean is not None
                                 else (None, 'no valid source flow samples in this window'))
-
-    for dq in ('dp', 'dps'):
-        if dq not in quantities:
-            continue
-        # Mean of |sample| in bar against the set in bar, % of set. No scaling.
-        col = DP_COLUMNS[dq]
-        half = _mean_dev_half(spec, dq)
-        set_bar, why = _entry_dp_set_for(dq, entry)
-        frame = window_raw if (window_raw is not None and col in getattr(window_raw, 'columns', [])) else window_dev
-        if half is None:
-            out[dq] = (None, 'no pressure band is configured for this interval')
-        elif why:
-            out[dq] = (None, why)
-        else:
-            frame_why = _frame_reason(frame)
-            if frame_why:
-                out[dq] = (None, frame_why)
-            elif frame is None or col not in getattr(frame, 'columns', []):
-                out[dq] = (None, f'the sheet has no {col}')
-            else:
-                mean = _series_mean(_dp_abs_series(frame, col))
-                if mean is None:
-                    out[dq] = (None, 'no valid pressure samples in this window')
-                else:
-                    out[dq] = (_guideline_num(
-                        100.0 * (mean - float(set_bar)) / float(set_bar)), '')
 
     if 'tins' in quantities:
         # mean(T_in_source) − 10 °C set, in K. Water-to-water heating only.
@@ -15873,7 +15831,13 @@ def _guideline_dbwb_on_load(entry, row, payload) -> bool:
 # means and on Eval0 (with Eval0's own % of set for its colour). Every unit and
 # duty. A version-11 or older payload has none of these, so it is a miss (n/a
 # until Compute missing scores). Opening a page does not recompute.
-GUIDELINE_SCORE_CACHE_VERSION = 12
+# 13: the pressure difference has no set. H / eq / Eval individual % of |Δp|
+# and |Δp| source are the share of samples outside ±10 % of that window's own
+# mean |Δp| (stored beside them as ``{slot}_dp_mean_bar`` /
+# ``{slot}_dps_mean_bar``), and the mean % of set cells are gone. A version-12
+# or older payload was scored against the profile sets, so it is a miss (n/a
+# until Compute missing scores). Opening a page does not recompute.
+GUIDELINE_SCORE_CACHE_VERSION = 13
 
 # The row fields that need the sheet. Everything else on a Guideline Windows row
 # — identity, kind, clock times, parent Tsup/Q/P/COP — is read from ``results``
@@ -15973,9 +15937,9 @@ def _guideline_window_op_means(df_full, start, end, entry):
         blocked['avg_t_wb'] = COOLING_WB_NOT_SCORED
     elif 'wb' not in applicable:
         blocked['avg_t_wb'] = 'the wet-bulb check does not apply'
-    # Mean |Δp| source in bar: water-to-water with a fixed source flow and a
-    # dp_source_set_bar only; otherwise n/a with that reason.
-    _src_set, src_why = _entry_dp_source_set_bar(entry)
+    # Mean |Δp| source in bar: water-to-water with a fixed source flow only;
+    # otherwise n/a with that reason.
+    _src_scored, src_why = _entry_dp_source_scored(entry)
     if src_why:
         blocked['avg_dp_source_abs'] = src_why
     elif DP_SOURCE_COLUMN not in getattr(window, 'columns', []):
@@ -16048,6 +16012,9 @@ def _guideline_eval_parent_sets(entry, cache=None) -> dict:
     cooling = _entry_is_cooling(entry)
     switch = _window_switch_setpoints(entry, file_name)
     out = {'switch': switch is not None,
+           # Applied-load references (or None) and their hovers, from the same helper.
+           'applied': sp.get('applied'),
+           'ref_hover': {q: _applied_ref_hover(sp, q) for q in ('tsup', 'tmean', 'q')},
            'tsup': sp.get('tsup'), 'tsup_reason': PERIOD_STAT_COLOUR_NO_SETPOINT['tsup'],
            'tmean': sp.get('tmean'), 'tmean_reason': PERIOD_STAT_COLOUR_NO_SETPOINT['tmean'],
            'q_set': sp.get('q_set'),
@@ -16302,21 +16269,23 @@ GUIDELINE_SCORE_VALUE_KEYS = (
     'h_flow_pct', 'eq_flow_pct', 'eval_flow_pct',
     'h_dp_pct', 'eq_dp_pct', 'eval_dp_pct',
     'h_dps_pct', 'eq_dps_pct', 'eval_dps_pct',
+    'h_dp_mean_bar', 'eq_dp_mean_bar', 'eval_dp_mean_bar',
+    'h_dps_mean_bar', 'eq_dps_mean_bar', 'eval_dps_mean_bar',
     'h_tins_pct', 'eq_tins_pct', 'eval_tins_pct',
     'h_sflow_pct', 'eq_sflow_pct', 'eval_sflow_pct',
     'h_volt_pct', 'eq_volt_pct', 'eval_volt_pct',
     'd_db_pct', 'd_dtreturn_pct', 'd_volt_pct',
     's_db_pct', 's_wb_pct', 's_flow_pct', 's_dtreturn_pct', 's_tins_pct', 's_sflow_pct',
     's_volt_pct',
-    'h_mean_db_k', 'h_mean_wb_k', 'h_mean_dtreturn_k', 'h_mean_flow_pct', 'h_mean_dp_pct',
-    'h_mean_dps_pct', 'h_mean_tins_k', 'h_mean_sflow_pct', 'h_mean_volt_pct',
+    'h_mean_db_k', 'h_mean_wb_k', 'h_mean_dtreturn_k', 'h_mean_flow_pct',
+    'h_mean_tins_k', 'h_mean_sflow_pct', 'h_mean_volt_pct',
     'd_mean_db_k', 'd_mean_wb_k', 'd_mean_volt_pct',
     's_mean_db_k', 's_mean_wb_k', 's_mean_flow_pct', 's_mean_tins_k', 's_mean_sflow_pct',
     's_mean_volt_pct',
-    'eq_mean_db_k', 'eq_mean_wb_k', 'eq_mean_dtreturn_k', 'eq_mean_flow_pct', 'eq_mean_dp_pct',
-    'eq_mean_dps_pct', 'eq_mean_tins_k', 'eq_mean_sflow_pct', 'eq_mean_volt_pct',
+    'eq_mean_db_k', 'eq_mean_wb_k', 'eq_mean_dtreturn_k', 'eq_mean_flow_pct',
+    'eq_mean_tins_k', 'eq_mean_sflow_pct', 'eq_mean_volt_pct',
     'eval_mean_db_k', 'eval_mean_wb_k', 'eval_mean_dtreturn_k', 'eval_mean_flow_pct',
-    'eval_mean_dp_pct', 'eval_mean_dps_pct', 'eval_mean_tins_k', 'eval_mean_sflow_pct',
+    'eval_mean_tins_k', 'eval_mean_sflow_pct',
     'eval_mean_volt_pct',
     'eval_delta_cop',
 ) + (GUIDELINE_DELTA_COP_AUDIT_KEYS + GUIDELINE_PIECE_VALUE_KEYS + DB_MINUS_WB_VALUE_KEYS
@@ -16731,10 +16700,8 @@ def _guideline_cooling_unscored(row, reason=COOLING_NOT_SCORED, keep_flow=False,
     The flow cells are kept only with ``keep_flow`` (scored against the stored
     fixed cooling flow, see ``_guideline_cooling_flow_state``); otherwise they
     are emptied with ``flow_reason``. ΔCOP, the evaluation means and the pieces
-    are not touched. The sink pressure mean % (``dp``) is not touched either:
-    since cache version 8 it is scored against ``dp_cooling_set_bar`` on a
-    fixed-flow cooling row, and the scorer leaves it n/a with the reason
-    otherwise. The water-to-water source flow cells (``sflow``, individual and
+    are not touched. The pressure difference has no mean cell (since cache
+    version 13). The water-to-water source flow cells (``sflow``, individual and
     mean) are never touched: Table 4's H or C cell scores them on cooling too.
     """
     flow_reason = flow_reason or reason
@@ -16787,7 +16754,7 @@ def _guideline_cooling_unscored(row, reason=COOLING_NOT_SCORED, keep_flow=False,
             # cells are never emptied here (individual cells are not touched above).
             # Supply voltage ('volt', since cache version 12) is the same 230 V
             # check on heating and cooling, so it is never emptied here either.
-            if quantity in ('dp', 'sflow', 'volt'):
+            if quantity in ('sflow', 'volt'):
                 continue
             # Interval D is heating only: its mean dry-bulb is never kept.
             if _kept(quantity) and not (iv == 'D' and quantity == 'db'):
@@ -16891,6 +16858,9 @@ def _guideline_row_base(entry, periods, lengths, index=None):
         'h_flow_pct': None, 'eq_flow_pct': None, 'eval_flow_pct': None,
         'h_dp_pct': None, 'eq_dp_pct': None, 'eval_dp_pct': None,
         'h_dps_pct': None, 'eq_dps_pct': None, 'eval_dps_pct': None,
+        # The window mean |Δp| in bar each pressure % was read against.
+        'h_dp_mean_bar': None, 'eq_dp_mean_bar': None, 'eval_dp_mean_bar': None,
+        'h_dps_mean_bar': None, 'eq_dps_mean_bar': None, 'eval_dps_mean_bar': None,
         # Water-to-water source inlet temperature, % of samples outside ±0.5 K.
         'h_tins_pct': None, 'eq_tins_pct': None, 'eval_tins_pct': None,
         # Supply voltage, % of samples outside ±4 % of the 230 V set.
@@ -16902,8 +16872,8 @@ def _guideline_row_base(entry, periods, lengths, index=None):
         # Tsup / dTreturn, % of set for flow. A different quantity from the
         # individual shares above, with its own mean half-widths.
         'h_mean_db_k': None, 'h_mean_wb_k': None,
-        'h_mean_dtreturn_k': None, 'h_mean_flow_pct': None, 'h_mean_dp_pct': None,
-        'h_mean_dps_pct': None, 'h_mean_tins_k': None, 'h_mean_volt_pct': None,
+        'h_mean_dtreturn_k': None, 'h_mean_flow_pct': None,
+        'h_mean_tins_k': None, 'h_mean_volt_pct': None,
         'd_mean_db_k': None, 'd_mean_wb_k': None, 'd_mean_volt_pct': None,
         's_mean_db_k': None, 's_mean_wb_k': None, 's_mean_flow_pct': None,
         's_mean_tins_k': None, 's_mean_volt_pct': None,
@@ -17440,6 +17410,9 @@ def _guideline_score_rows_on_sheet(items, parents, file_name, data_set, df_full,
                     val, why = hband[metric]
                     row[f'{slot}_{metric}_pct'] = val
                     row[f'{metric}_reasons'][slot] = why
+                # The window mean |Δp| in bar each pressure % was read against.
+                for metric in ('dp', 'dps'):
+                    row[f'{slot}_{metric}_mean_bar'] = (hband.get(f'{metric}_mean') or (None, ''))[0]
             d_pcts = _window_ds_band_pcts(
                 df_dev, df_full, _spans_from_row(row, 'd'), spec_d, parent,
                 row['file_name'], row['data_set'], ('db', 'dtreturn', 'volt'), interval='D')
@@ -17814,10 +17787,7 @@ def _guideline_row_sets(entry, cache=None) -> dict:
         'dbwb': (_safe(_entry_dbwb_target, entry) or (None, ''))[0],
         'flow': _guideline_num(flow[1]),
         'flow_type': flow[0],
-        # Pressure-difference sets in bar: sink dp_set_bar (fixed flow only) and
-        # water-to-water source dp_source_set_bar (fixed source flow only).
-        'dp': _guideline_num((_safe(_entry_dp_set_bar, entry) or (None, ''))[0]),
-        'dps': _guideline_num((_safe(_entry_dp_source_set_bar, entry) or (None, ''))[0]),
+        # No pressure-difference set: the reference is each window's mean |Δp|.
         # Source inlet set °C (10 °C), water-to-water heating rows only.
         'tins': _guideline_num((_safe(_entry_source_inlet_set, entry) or (None, ''))[0]),
         # Source flow set (m³/h or kg/s): water-to-water fixed source flow only.
@@ -17856,9 +17826,29 @@ def _guideline_eval_q_pct_on_load(entry, row, cache=None) -> None:
         sets = _guideline_eval_parent_sets(entry, cache=cache)
     except Exception as e:
         msg = f'the setpoints could not be resolved: {e}'
-        sets = {'q_set': None, 'q_reason': msg}
+        sets = {'q_set': None, 'q_reason': msg, 'unresolved': True}
     q_set = _guideline_num(sets.get('q_set'))
     row['eval_q_set_kw'] = q_set if q_set else None
+    # Applied-load references: hovers, and supply / mean re-read from the stored
+    # Eval and Eval0 means against today's references, like capacity below. The
+    # stored means are not touched; the same _guideline_eval_parent_devs as the
+    # scorer, so a row whose references did not change keeps its numbers.
+    row['ref_hover'] = sets.get('ref_hover') or {}
+    row['applied_setpoint'] = bool((sets.get('applied') or {}).get('active'))
+    for quantity, mean_key, dev_key, reason_key, reason_cell in (
+            ('tsup', 'eval_tsup', 'eval_mean_tsup_k', 'eval_parent_reasons', 'tsup'),
+            ('tmean', 'eval_avg_t_mean_log', 'eval_mean_tmean_k', 'eval_parent_reasons', 'tmean'),
+            ('tsup', 'eval0_tsup', 'eval0_mean_tsup_k', 'eval0_reasons', 'mean_tsup_k'),
+            ('tmean', 'eval0_avg_t_mean_log', 'eval0_mean_tmean_k', 'eval0_reasons', 'mean_tmean_k')):
+        # Unresolved references keep what the scorer stored.
+        if sets.get('unresolved') or row.get(mean_key) is None:
+            continue
+        dev, why = _guideline_eval_parent_devs({quantity: row.get(mean_key)}, sets)[quantity]
+        row[dev_key] = dev
+        reasons = row.get(reason_key)
+        if not isinstance(reasons, dict):
+            reasons = row[reason_key] = {}
+        reasons[reason_cell] = '' if dev is not None else why
     for q_key, pct_key, reason_key, reason_cell in (
             ('eval_q', 'eval_mean_q_pct', 'eval_parent_reasons', 'q'),
             ('eval0_q', 'eval0_mean_q_pct', 'eval0_reasons', 'mean_q_pct')):
@@ -18050,6 +18040,8 @@ def _guideline_window_rows(rowids=None) -> dict:
         's_flow_pct_band': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'flow_instantaneous_pct'),
         's_dtreturn_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'dtreturn_k'),
         's_dbwb_k': _interval_spec_half((interval_cfg.get('intervals') or {}).get('S'), 'db_minus_wb_k'),
+        # Individual pressure width of H (also eq / Eval): ±% of the window mean |Δp|.
+        'h_dp_pct_band': _interval_spec_half((interval_cfg.get('intervals') or {}).get('H'), 'dp_instantaneous_pct'),
         # Individual flow width of H (also eq / Eval), sink and source flow alike.
         'h_flow_pct_band': _interval_spec_half((interval_cfg.get('intervals') or {}).get('H'), 'flow_instantaneous_pct'),
         # Source inlet temperature, individual ±K (H also used by eq / Eval).
@@ -18063,7 +18055,7 @@ def _guideline_window_rows(rowids=None) -> dict:
            for iv in ('H', 'D', 'S')},
         # The mean half-widths, so the headings can name the band the mean
         # columns were read against (H mean DB ±0.3 K, not the parent 0.6 K).
-        **{f'mean_{iv.lower()}_{q + "_pct" if q in ("flow", "sflow", "dp", "dps", "volt") else q + "_k"}':
+        **{f'mean_{iv.lower()}_{q + "_pct" if q in ("flow", "sflow", "volt") else q + "_k"}':
            _mean_dev_half((interval_cfg.get('intervals') or {}).get(iv), q)
            for iv in ('H', 'D', 'S') for q in MEAN_DEV_QUANTITIES[iv]},
         **{f'mean_{iv.lower()}_dbwb_k':
@@ -20985,6 +20977,7 @@ def deviations():
         
         # Convert database columns to the format expected by template
         deviation_stats = []
+        applied_cache = {}
         for entry in results:
             # Calculate cycle duration
             start_time = entry.get('start_time')
@@ -21131,6 +21124,9 @@ def deviations():
 
             # A flow scored against a computed set is stored without its set; name
             # that set at read time (it is never written back).
+            # _hover_flow_type: which stored cycle-mean flow (mass or volume) the
+            # flow hover names; the computed set's type when it has no stored one.
+            _hover_flow_type = stats.get('flow_set_type')
             if (not stats['tmean_is_variable_flow'] and stats.get('flow_setpoint') is None
                     and (stats.get('mean_flow_dev_pct') is not None
                          or stats.get('flow_percentage') is not None)):
@@ -21146,6 +21142,7 @@ def deviations():
                     _cft, _cfv, _ccomp = None, None, False
                 if _ccomp and _cft and _cfv:
                     stats['flow_setpoint_display'] = _computed_flow_display(_cft, _cfv)
+                    _hover_flow_type = _cft
 
             # Flow checks apply only to fixed-flow tests (PD-04). Hide stored % on
             # variable-flow rows so old databases do not need a recalculation.
@@ -21201,6 +21198,56 @@ def deviations():
             else:
                 stats['mean_q_dev_kw'] = None
                 stats['mean_q_dev_pct'] = None
+
+            # Applied-load setpoints: a row with its own load or supply takes the
+            # supply, mean and capacity references from _period_stat_setpoints,
+            # the helper Guideline Windows and Period Statistics read. A row with
+            # neither field is not touched. Bands are unchanged.
+            stats['applied'] = None
+            stats['applied_hover'] = {}
+            stats['applied_editable'] = not _entry_is_cooling(entry) and not hybrid_switch_token(entry)
+            if stats['applied_editable'] and (
+                    _applied_field(entry.get('applied_load_kw'), positive=True) is not None
+                    or _applied_field(entry.get('applied_tsup_c')) is not None):
+                try:
+                    _sp = _period_stat_setpoints(entry, conn, applied_cache)
+                except Exception as _ap_err:
+                    print(f"Applied setpoint lookup failed for rowid={entry.get('rowid')}: {_ap_err}")
+                    _sp = {}
+                _ap = _sp.get('applied') or {}
+                if _ap.get('active'):
+                    stats['applied'] = _ap
+                    stats['applied_hover'] = {q: _applied_ref_hover(_sp, q)
+                                              for q in ('tsup', 'tmean', 'q')}
+                    if _ap.get('tsup') is not None:
+                        stats['tsup_setpoint'] = round(_ap['tsup'], 3)
+                        stats['mean_tsup_deviation'] = (
+                            round(avg_t_supply - _ap['tsup'], 3) if avg_t_supply is not None else None)
+                    if stats['tmean_is_variable_flow'] and _sp.get('tmean') is not None:
+                        stats['tmean_setpoint'] = round(_sp['tmean'], 3)
+                        stats['mean_tmean_deviation'] = (
+                            round(avg_t_mean_log - _sp['tmean'], 3)
+                            if avg_t_mean_log is not None else None)
+                    if _ap.get('q_set') is not None:
+                        qset = _ap['q_set']
+                        stats['qset_kw'] = round(qset, 3)
+                        stats['qset_reason'] = None
+                        if mean_q is not None:
+                            stats['mean_q_dev_kw'] = round(mean_q - qset, 3)
+                            stats['mean_q_dev_pct'] = round(100.0 * (mean_q - qset) / qset, 2)
+            # Hover only: the measured cycle means each deviation above was taken
+            # from, so a hover reads measured value, set, signed deviation, band.
+            # Nothing here is scored or stored.
+            stats['measured_db'] = safe_float(avg_t_db)
+            stats['measured_wb'] = safe_float(avg_t_wb)
+            stats['measured_tsup'] = safe_float(avg_t_supply)
+            stats['measured_tmean'] = avg_t_mean_log
+            stats['measured_q'] = safe_float(mean_q)
+            stats['measured_flow'], stats['measured_flow_unit'] = None, None
+            if _hover_flow_type in ('mass', 'volume') and not stats['tmean_is_variable_flow']:
+                stats['measured_flow'] = safe_float(entry.get(
+                    'avg_mass_flow' if _hover_flow_type == 'mass' else 'avg_volume_flow'))
+                stats['measured_flow_unit'] = 'kg/s' if _hover_flow_type == 'mass' else 'm³/h'
             # Cooling row only: stored cooling capacity against the building
             # cooling load at its letter (own keys; Qset above stays empty).
             stats.update(_entry_cooling_load(entry, hp_id=hp_id,
@@ -21252,6 +21299,97 @@ def deviations():
                              flow_modes=FLOW_MODES)
     finally:
         conn.close()
+
+
+def _applied_input(raw, name, positive=False, lo=None, hi=None):
+    """``(value or None, error or None)`` for one applied field from the editor."""
+    if raw is None or (isinstance(raw, str) and raw.strip() == ''):
+        return None, None
+    try:
+        v = float(str(raw).strip().replace(',', '.'))
+    except (TypeError, ValueError):
+        return None, f'{name} must be a number or empty'
+    if not np.isfinite(v):
+        return None, f'{name} must be a finite number or empty'
+    if positive and v <= 0:
+        return None, f'{name} must be above 0, or empty for the letter'
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        return None, f'{name} must lie between {lo:g} and {hi:g}, or be empty'
+    return v, None
+
+
+@app.route('/api/applied_setpoint', methods=['POST'])
+def api_applied_setpoint():
+    """Preview or save one row's applied load and supply.
+
+    Body: ``rowid``, ``applied_load_kw``, ``applied_tsup_c`` (empty = none) and
+    ``save`` (false = preview only, nothing written). Answers with the references
+    ``_period_stat_setpoints`` gives the row with those values, so the editor
+    shows the same numbers the three pages colour against.
+    """
+    payload = request.get_json(silent=True) or {}
+    rowid = safe_int(payload.get('rowid'))
+    if rowid is None:
+        return jsonify({'success': False, 'message': 'rowid is missing'})
+    load, err = _applied_input(payload.get('applied_load_kw'), 'Applied load (kW)', positive=True)
+    if err:
+        return jsonify({'success': False, 'message': err})
+    tsup, err = _applied_input(payload.get('applied_tsup_c'), 'Supply (°C)', lo=0.0, hi=100.0)
+    if err:
+        return jsonify({'success': False, 'message': err})
+    save = bool(payload.get('save'))
+
+    init_deviation_columns()
+    conn = get_db_connection()
+    try:
+        row = conn.execute('SELECT rowid, * FROM results WHERE rowid = ?', (rowid,)).fetchone()
+        if row is None:
+            return jsonify({'success': False, 'message': f'row {rowid} not found'})
+        entry = _entry_with_hp_id(dict(row))
+        if _entry_is_cooling(entry) or hybrid_switch_token(entry):
+            return jsonify({'success': False, 'message': (
+                'cooling rows and hybrid switch points keep their own references — '
+                'an applied load is for heating letters')})
+        entry['applied_load_kw'], entry['applied_tsup_c'] = load, tsup
+        sp = _period_stat_setpoints(entry, conn)
+        ap = sp.get('applied')
+        if ap is None:
+            preview = _entry_applied_setpoints(
+                entry, dict(sp), sp.get('pdesign_kw'), sp.get('db'),
+                file_name=entry.get('file_name'), hp_id=entry.get('hp_id'), preview=True)
+            ap = preview.get('applied_preview') or {}
+        if save:
+            conn.execute('UPDATE results SET applied_load_kw = ?, applied_tsup_c = ? WHERE rowid = ?',
+                         (load, tsup, rowid))
+            conn.commit()
+    finally:
+        conn.close()
+
+    def _r(v, n):
+        v = _guideline_num(v)
+        return None if v is None else round(v, n)
+
+    return jsonify({
+        'success': True,
+        'saved': save,
+        'rowid': rowid,
+        'letter': sp.get('letter'),
+        'active': bool(ap.get('active')),
+        'variable_flow': bool(sp.get('variable_flow')),
+        'pdesign_kw': _r(sp.get('pdesign_kw'), 3),
+        'plc_letter': _r(ap.get('plc_letter'), 4),
+        'plc_applied': _r(ap.get('plc_applied'), 4),
+        'tsup_prefill': _r(ap.get('tsup_prefill'), 2),
+        'tsup': _r(ap.get('tsup'), 2),
+        'tsup_source': ap.get('tsup_source'),
+        'tmean': _r(sp.get('tmean'), 2),
+        'tmean_rule': ap.get('tmean_rule'),
+        'q_set': _r(sp.get('q_set'), 3),
+        'letter_tsup': _r(sp.get('letter_tsup'), 2),
+        'letter_tmean': _r(sp.get('letter_tmean'), 2),
+        'letter_q_set': _r(sp.get('letter_q_set'), 3),
+        'hover': {q: _applied_ref_hover(sp, q) for q in ('tsup', 'tmean', 'q')},
+    })
 
 
 @app.route('/dtreturn_insights')
@@ -21320,9 +21458,7 @@ PERIOD_STAT_DISPLAY_TITLES = {
     'avg_dp_source_abs': ('mean |Δp| source bar: source pressure difference, sign removed, bar. '
                           'The mean of the absolute value of each sample of the stored column '
                           'Pressure difference_source. Water-to-water with a fixed source flow '
-                          'and a source pressure set for the row application only '
-                          '(LT / HT dp_source_<app>_bar, MT dp_source_set_bar); '
-                          'other rows leave it empty.'),
+                          'only; other rows leave it empty.'),
     'avg_t_in_source': ('mean T source inlet °C: the mean of T_in_source, the liquid heat source '
                         'inlet temperature (not the indoor return and not the source pressure). '
                         'Coloured against the 10 °C source inlet set: H / On ±0.2 K, S / Off '
@@ -21363,8 +21499,8 @@ PERIOD_STAT_OUT_BAND_CLASS = 'pstat-out-band'
 PERIOD_STAT_COLOUR_METRICS = {
     'H': {'avg_t_db': 'db', 'avg_t_wb': 'wb', 'dtreturn_avg': 'dtreturn',
           'avg_volume_flow': 'flow', 'avg_mass_flow': 'flow',
-          # Pressure difference on H / On only; D and S have no pressure cell.
-          'avg_dp_abs': 'dp', 'avg_dp_source_abs': 'dps',
+          # No pressure difference: it has no set, and Table 4's ±10 % is read
+          # against the window's own mean, so the mean |Δp| stays uncoloured.
           # Source inlet temperature (water-to-water): H / On ±0.2 K, S / Off ±0.5 K.
           'avg_t_in_source': 'tins',
           # Source flow (water-to-water, fixed): H / On ±1 %, S / Off ±2.5 % of set.
@@ -21386,15 +21522,13 @@ PERIOD_STAT_COLOUR_AGAINST = {
     'tmean': 'the Table 3 mean water temperature',
     'flow': 'the flow set',
     'q': 'Qset',
-    'dp': 'the pressure-difference set',
-    'dps': 'the source pressure-difference set',
     'tins': 'the source inlet set',
     'sflow': 'the source flow set',
 }
 
 PERIOD_STAT_COLOUR_UNITS = {
     'db': 'K', 'wb': 'K', 'dtreturn': 'K', 'tsup': 'K', 'tmean': 'K',
-    'flow': '% of set', 'q': '% of set', 'dp': '% of set', 'dps': '% of set',
+    'flow': '% of set', 'q': '% of set',
     'tins': 'K', 'sflow': '% of set',
 }
 
@@ -21405,8 +21539,6 @@ PERIOD_STAT_COLOUR_NO_SETPOINT = {
     'tmean': 'no Table 3 mean water temperature for this test condition',
     'flow': 'no flow set point is configured for this unit',
     'q': 'no Qset — Pdesign is not configured for this unit',
-    'dp': 'no pressure-difference set for this unit',
-    'dps': DP_NO_SOURCE_SET,
     'tins': TIN_SOURCE_NOT_WATER_WATER,
     'sflow': SFLOW_NO_SET,
 }
@@ -21478,13 +21610,213 @@ def _period_stat_colour_bands(interval_cfg=None, parent_cfg=None) -> dict:
 
     return {
         'H': {q: _mean_dev_half(ivs.get('H'), q)
-              for q in ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'dp', 'dps', 'tins')},
+              for q in ('db', 'wb', 'dtreturn', 'flow', 'sflow', 'tins')},
         'D': {q: _mean_dev_half(ivs.get('D'), q) for q in ('db', 'wb')},
         'S': {q: _mean_dev_half(ivs.get('S'), q) for q in ('db', 'wb', 'flow', 'sflow', 'tins')},
         'parent': {'tsup': _parent_half('mean_tsup_k'),
                    'tmean': _parent_half('mean_tmean_k'),
                    'q': _parent_half('mean_q_band_pct')},
     }
+
+# ---------------------------------------------------------------------------
+# Applied-load setpoints, per results row.
+#
+# A lab often runs a letter at another load than the EN 14825 one: a higher load
+# (the minimum continuous capacity + ~5 %) moves the supply up with it; a lower
+# load keeps the letter's supply. Two row fields hold what the lab ran:
+#   applied_load_kw  empty = the letter. The capacity reference.
+#   applied_tsup_c   empty = the prefill below. A number replaces the prefill.
+# Only the references move; the bands stay ±5 % / ±0.5 K. Outdoor dry-bulb,
+# wet-bulb and the fixed design flow stay on the letter. Cooling rows and hybrid
+# switch points keep their own references and ignore both fields.
+# ---------------------------------------------------------------------------
+APPLIED_SETPOINT_COLUMNS = {'applied_load_kw': 'REAL', 'applied_tsup_c': 'REAL'}
+# Room air the log-mean water temperature is taken against, °C.
+APPLIED_TMEAN_ROOM_C = 20.0
+APPLIED_SETPOINT_MARK = 'applied setpoint, not the EN 14825 letter point'
+
+
+def _applied_field(value, positive=False):
+    """A stored applied field as a finite float, or None (empty)."""
+    v = _guideline_num(value)
+    if v is None or (positive and v <= 0):
+        return None
+    return v
+
+
+def applied_setpoint_refs(letter_db, letter_tsup, letter_tmean, pdesign_kw, spread_k,
+                          applied_load_kw=None, applied_tsup_c=None,
+                          variable_flow=False) -> dict:
+    """The supply, mean and capacity references of one heating row. Pure.
+
+    ``plc_letter`` = (16 − letter dry-bulb) / (16 − (−10)); ``plc_applied`` =
+    applied load / design capacity. Supply prefill: above the letter part load,
+    letter supply + (plc_applied − plc_letter) × spread; otherwise the letter
+    supply. A typed ``applied_tsup_c`` wins over the prefill. The mean moves only
+    on a variable-flow row whose supply reference left the letter: the log mean
+    of that supply and a return one spread cooler, against 20 °C room air; a
+    return at or below 20 °C keeps the letter mean. ``q_set`` is the applied load
+    itself, or None (keep the letter Qset).
+    """
+    load = _applied_field(applied_load_kw, positive=True)
+    typed = _applied_field(applied_tsup_c)
+    db = _guideline_num(letter_db)
+    t_letter = _guideline_num(letter_tsup)
+    m_letter = _guideline_num(letter_tmean)
+    pdesign = _applied_field(pdesign_kw, positive=True)
+    spread = _applied_field(spread_k, positive=True)
+
+    plc_letter = None
+    if db is not None and abs(TSET_INDOOR_HEATING - TDESIGN_MT) > 1e-9:
+        plc_letter = (TSET_INDOOR_HEATING - db) / (TSET_INDOOR_HEATING - TDESIGN_MT)
+    plc_applied = (load / pdesign) if (load is not None and pdesign is not None) else None
+
+    prefill, prefill_rule = t_letter, 'letter'
+    if load is not None and t_letter is not None:
+        if plc_applied is None or plc_letter is None:
+            prefill_rule = 'letter_no_part_load'
+        elif plc_applied > plc_letter:
+            if spread is None:
+                prefill_rule = 'letter_no_spread'
+            else:
+                prefill = round(t_letter + (plc_applied - plc_letter) * spread, 2)
+                prefill_rule = 'raised'
+        else:
+            prefill_rule = 'lower_load'
+
+    if typed is not None:
+        tsup, tsup_source = typed, 'typed'
+    elif load is not None:
+        tsup, tsup_source = prefill, ('prefill' if prefill_rule == 'raised' else 'letter')
+    else:
+        tsup, tsup_source = t_letter, 'letter'
+
+    tmean, tmean_rule, t_return = m_letter, 'letter', None
+    if not variable_flow:
+        tmean_rule = 'fixed_flow'
+    elif tsup is not None and t_letter is not None and abs(tsup - t_letter) < 1e-9:
+        tmean_rule = 'letter'
+    elif tsup is not None and spread is not None:
+        t_return = tsup - spread
+        if t_return <= APPLIED_TMEAN_ROOM_C:
+            tmean_rule = 'return_too_cold'
+        else:
+            tmean = APPLIED_TMEAN_ROOM_C + spread / float(np.log(
+                (tsup - APPLIED_TMEAN_ROOM_C) / (t_return - APPLIED_TMEAN_ROOM_C)))
+            tmean_rule = 'log_mean'
+    elif tsup is not None:
+        tmean_rule = 'letter_no_spread'
+
+    return {
+        'active': load is not None or typed is not None,
+        'load_kw': load, 'tsup_typed': typed,
+        'pdesign_kw': pdesign, 'spread_k': spread,
+        'plc_letter': plc_letter, 'plc_applied': plc_applied,
+        'tsup_prefill': prefill, 'prefill_rule': prefill_rule,
+        'tsup': tsup, 'tsup_source': tsup_source,
+        'tmean': tmean, 'tmean_rule': tmean_rule, 't_return': t_return,
+        'q_set': load,
+        'letter_tsup': t_letter, 'letter_tmean': m_letter,
+    }
+
+
+def _applied_ref_hover(setpoints, quantity) -> str:
+    """Hover text naming the applied reference and the letter value, or ``''``.
+
+    ``setpoints`` is ``_period_stat_setpoints``'s answer. Empty unless the row
+    carries an applied load or supply. One text for Deviations, Guideline Windows
+    and Period Statistics.
+    """
+    sp = setpoints or {}
+    ap = sp.get('applied') or {}
+    if not ap.get('active'):
+        return ''
+    letter = str(sp.get('letter') or '').strip() or 'letter'
+    if quantity == 'tsup':
+        t, src = ap.get('tsup'), ap.get('tsup_source')
+        lt = ap.get('letter_tsup')
+        if t is None:
+            return ''
+        if src == 'typed':
+            how = 'typed on the row'
+        elif src == 'prefill':
+            how = ('raised from the applied part load %.3f above the letter %.3f, %g K spread'
+                   % (ap['plc_applied'], ap['plc_letter'], ap['spread_k']))
+        else:
+            how = {'lower_load': 'applied load at or below the letter part load — letter supply kept',
+                   'letter_no_part_load': 'no design capacity or letter dry-bulb — letter supply kept',
+                   'letter_no_spread': 'no spread for this application — letter supply kept',
+                   }.get(ap.get('prefill_rule'), 'letter supply')
+        lt_txt = ('%g °C' % lt) if lt is not None else 'none'
+        return ('%s: supply reference %.2f °C (%s); %s supply %s'
+                % (APPLIED_SETPOINT_MARK, t, how, letter, lt_txt))
+    if quantity == 'tmean':
+        m, rule, lm = ap.get('tmean'), ap.get('tmean_rule'), ap.get('letter_tmean')
+        lm_txt = ('%g °C' % lm) if lm is not None else 'none'
+        if rule == 'fixed_flow':
+            return '%s: fixed flow — the mean is not used' % APPLIED_SETPOINT_MARK
+        if m is None:
+            return ''
+        if rule == 'log_mean':
+            how = ('log mean of supply %.2f °C and return %.2f °C against %g °C room'
+                   % (ap['tsup'], ap['t_return'], APPLIED_TMEAN_ROOM_C))
+        else:
+            how = {'return_too_cold': 'return one spread below the supply would be 20 °C or colder '
+                                      '— letter mean kept',
+                   'letter_no_spread': 'no spread for this application — letter mean kept',
+                   }.get(rule, 'supply on the letter — letter mean kept')
+        return ('%s: mean reference %.2f °C (%s); %s mean %s'
+                % (APPLIED_SETPOINT_MARK, m, how, letter, lm_txt))
+    if quantity == 'q':
+        q, lq = ap.get('q_set'), sp.get('letter_q_set')
+        if q is None:
+            return ''
+        plc = ap.get('plc_applied')
+        lq_txt = ('%.2f kW' % lq) if lq is not None else 'none'
+        return ('%s: capacity reference applied load %.2f kW%s; %s Qset %s'
+                % (APPLIED_SETPOINT_MARK, q,
+                   (' (part load %.3f)' % plc) if plc is not None else '', letter, lq_txt))
+    return ''
+
+
+def _entry_applied_setpoints(entry, out, pdesign, db_set, file_name=None, hp_id=None,
+                             preview=False):
+    """Move ``out``'s supply, mean and Qset to the row's applied references.
+
+    ``out`` is ``_period_stat_setpoints``'s dict for a heating, non-switch row.
+    The letter values stay in ``letter_tsup`` / ``letter_tmean`` /
+    ``letter_q_set``; ``applied`` holds ``applied_setpoint_refs``. A row with
+    neither field keeps every reference and gets ``applied`` = None.
+    ``preview`` (the row editor only) also fills ``applied_preview`` for a row
+    with neither field, so the editor can show the letter part load and supply.
+    """
+    out['letter_tsup'] = out.get('tsup')
+    out['letter_tmean'] = out.get('tmean')
+    out['letter_q_set'] = out.get('q_set')
+    out['applied'] = None
+    load = _applied_field(entry.get('applied_load_kw'), positive=True)
+    typed = _applied_field(entry.get('applied_tsup_c'))
+    if load is None and typed is None and not preview:
+        return out
+    try:
+        spread = unit_config.heating_delta_t_variable_flow(
+            _entry_application(entry, file_name, hp_id), entry.get('condition_set_id'))
+    except Exception:
+        spread = None
+    ap = applied_setpoint_refs(db_set, out.get('tsup'), out.get('tmean'), pdesign, spread,
+                               load, typed, bool(out.get('variable_flow')))
+    out['applied_preview'] = ap
+    if not ap['active']:
+        return out
+    out['applied'] = ap
+    out['tsup'] = ap['tsup']
+    if ap['tmean_rule'] == 'log_mean':
+        out['tmean'] = ap['tmean']
+    if ap['q_set'] is not None:
+        out['q_set'] = ap['q_set']
+        out['q_reason'] = None
+    return out
+
 
 def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
     """What one parent's means are coloured against. SQLite + config only.
@@ -21509,7 +21841,9 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
            entry.get('climate'), entry.get('application'), str(tc),
            entry.get('flow_config'), entry.get('dev_db_setpoint'),
            entry.get('dev_flow_setpoint'), entry.get('dev_flow_set_type'),
-           entry.get('hybrid_method'))
+           entry.get('hybrid_method'),
+           # Applied-load setpoints: a row's own load and supply move its references.
+           entry.get('applied_load_kw'), entry.get('applied_tsup_c'))
     if cache is not None and key in cache:
         return cache[key]
 
@@ -21551,14 +21885,8 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
         'flow_set': flow[1],
         'variable_flow': variable_flow,
         'flow_not_set': (not cooling) and flow[2] == HEATING_FLOW_NOT_SET_REASON,
-        # Sink pressure-difference set in bar: dp_set_bar on a heating or hybrid
-        # row, dp_cooling_set_bar on a cooling row; or None with the reason:
-        # variable flow, no fixed cooling flow, or no set stored.
-        'dp_set': None,
-        'dp_reason': None,
-        # Source pressure-difference set in bar (dp_source_set_bar): water-to-water
-        # with a fixed source flow only, else None with the reason.
-        'dps_set': None,
+        # Why the source mean |Δp| is not shown (not water-to-water, or no fixed
+        # source flow), or None when it is. There is no pressure-difference set.
         'dps_reason': None,
         # Source inlet set °C (10 °C): water-to-water heating rows only.
         'tins': None,
@@ -21577,10 +21905,8 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
     # Hybrid letter (not a switch point): capacity follows hybrid_load_outdoor at
     # the letter outdoor temperature, as on Deviations. Dry bulb, wet bulb,
     # outlet, mean water and flow stay on the letter. No method: today's Qset.
-    dp = _safe(_entry_dp_set_bar, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['dp'])
-    out['dp_set'], out['dp_reason'] = _guideline_num(dp[0]), (dp[1] or None)
-    dps = _safe(_entry_dp_source_set_bar, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['dps'])
-    out['dps_set'], out['dps_reason'] = _guideline_num(dps[0]), (dps[1] or None)
+    dps = _safe(_entry_dp_source_scored, entry) or (None, DP_NOT_WATER_WATER)
+    out['dps_reason'] = dps[1] or None
     tins = _safe(_entry_source_inlet_set, entry) or (None, PERIOD_STAT_COLOUR_NO_SETPOINT['tins'])
     out['tins'], out['tins_reason'] = _guideline_num(tins[0]), (tins[1] or None)
     sflow = _safe(_entry_source_flow_set, entry) or (None, None, SFLOW_NOT_WATER_WATER)
@@ -21614,6 +21940,16 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
             outdoor, _why = hybrid_load_outdoor(method, hybrid_switch_token(entry), None, profile)
             if outdoor is not None:
                 out['q_set'] = compute_ua_and_qset(pdesign, outdoor)[1]
+    # The letter, for hovers. Then the row's applied load / supply, heating
+    # letters only: a cooling row and a switch point keep their own references.
+    out['letter'] = unit_config.condition_letter(tc) if tc not in (None, 'None') else None
+    out['pdesign_kw'] = pdesign
+    out['applied_editable'] = not cooling and switch is None
+    if cooling or switch is not None:
+        out['letter_tsup'], out['letter_tmean'] = out.get('tsup'), out.get('tmean')
+        out['letter_q_set'], out['applied'] = out.get('q_set'), None
+    else:
+        _entry_applied_setpoints(entry, out, pdesign, db_set, file_name=file_name, hp_id=hp_id)
     if cache is not None:
         cache[key] = out
     return out
@@ -21647,6 +21983,10 @@ def _period_stat_set_label(quantity, setpoints) -> str:
     sp = setpoints or {}
     if quantity == 'dtreturn':
         return ''
+    # An applied load or supply on the row: name that reference and the letter's.
+    applied = _applied_ref_hover(sp, quantity) if quantity in ('tsup', 'tmean', 'q') else ''
+    if applied:
+        return applied
     if quantity == 'flow':
         value = _guideline_num(sp.get('flow_set'))
         if value is None:
@@ -21656,9 +21996,6 @@ def _period_stat_set_label(quantity, setpoints) -> str:
     if quantity == 'q':
         value = _guideline_num(sp.get('q_set'))
         return '' if value is None else 'Qset %.2f kW' % value
-    if quantity in ('dp', 'dps'):
-        value = _guideline_num(sp.get(quantity + '_set'))
-        return '' if value is None else 'set %g bar' % value
     if quantity == 'tins':
         value = _guideline_num(sp.get('tins'))
         return '' if value is None else 'source inlet set %g °C' % value
@@ -21712,13 +22049,6 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
             return ('', PERIOD_STAT_COLOUR_NO_SETPOINT['flow'])
         if flow_type != ('volume' if metric_key == 'avg_volume_flow' else 'mass'):
             return ('', f'the configured flow set is {flow_type} flow')
-    if quantity in ('dp', 'dps') and _guideline_num(sp.get(quantity + '_set')) is None:
-        # Sink: fixed flow with a stored dp_set_bar. Source: water-to-water fixed
-        # source flow with a stored dp_source_set_bar. Otherwise plain with the
-        # reason; a source cell with no mean (no such column) stays empty.
-        if quantity == 'dps' and _guideline_num(value) is None:
-            return ('', '')
-        return ('', sp.get(quantity + '_reason') or PERIOD_STAT_COLOUR_NO_SETPOINT[quantity])
     if quantity == 'sflow':
         # Water-to-water only; the means are blanked on every other row. Fixed
         # source flow with a set only, and only the column whose type matches
@@ -21749,10 +22079,6 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
     if quantity == 'dtreturn':
         # dTreturn = T_return_emu − T_return_calc is already a deviation.
         dev = val
-    elif quantity in ('dp', 'dps'):
-        # Mean of |pressure difference| in bar against the set in bar, % of set.
-        ref = _guideline_num(sp.get(quantity + '_set'))
-        dev = 100.0 * (val - ref) / ref
     elif quantity == 'sflow':
         # Mean source flow against source_flow_set_value, % of set.
         ref = _guideline_num(sp.get('sflow_set'))
@@ -21774,8 +22100,11 @@ def _period_stat_cell_colour(group, metric_key, value, setpoints, bands):
 
     inside = abs(dev) <= float(band)
     set_label = _period_stat_set_label(quantity, sp)
+    against = PERIOD_STAT_COLOUR_AGAINST[quantity]
+    if quantity in ('tsup', 'tmean', 'q') and _applied_ref_hover(sp, quantity):
+        against = 'the applied reference'
     title = ('%+.2f %s from %s%s, draft mean band ±%g %s — %s'
-             % (dev, unit, PERIOD_STAT_COLOUR_AGAINST[quantity],
+             % (dev, unit, against,
                 (' (%s)' % set_label) if set_label else '',
                 float(band), unit, 'inside' if inside else 'outside'))
     return ((PERIOD_STAT_IN_BAND_CLASS if inside else PERIOD_STAT_OUT_BAND_CLASS),
@@ -21829,7 +22158,9 @@ PERIOD_STATS_ENTRY_COLUMNS = (
     "QCorrwBUH, PCorrwBUH, COPCorrwBUH, "
     "avg_heating_capacity_corr, avg_power_input_corr, cop_corr, "
     "avg_mass_flow, avg_volume_flow, "
-    "dtreturn_cache_min, dtreturn_cache_max, dtreturn_cache_avg, dtreturn_cache_n_valid"
+    "dtreturn_cache_min, dtreturn_cache_max, dtreturn_cache_avg, dtreturn_cache_n_valid, "
+    # Applied-load setpoints: the supply, mean and capacity references move with them.
+    "applied_load_kw, applied_tsup_c"
 )
 
 PERIOD_STATS_LEGACY_METHOD = 'auto_pelec'
@@ -22000,9 +22331,9 @@ def _load_period_statistics_rows(cycle_kind: str) -> list:
                 'display_order': e.get('display_order') or rid,
             }
             setpoints = _period_stat_setpoints(e, conn, setpoint_cache)
-            if setpoints.get('dps_set') is None:
-                # The source mean is shown only on a water-to-water fixed-source
-                # row with dp_source_set_bar; every other row leaves it empty.
+            if setpoints.get('dps_reason'):
+                # The source mean is shown only on a water-to-water row with a
+                # fixed source flow; every other row leaves it empty.
                 for k in [k for k in pivot if str(k).endswith('_avg_dp_source_abs')]:
                     pivot[k] = None
             if setpoints.get('tins') is None:
@@ -24361,12 +24692,37 @@ def _capacity_trace(entry, df_full, file_name, start, end):
     return pd.DataFrame({'time_elapsed': window['time_elapsed'], 'q': samples}), label, ''
 
 
-def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clock_spans, pct):
+def _plot_applied_setpoints(entry):
+    """``_period_stat_setpoints`` of a heating row with an applied load or supply, else None.
+
+    Deviations Plot only: the same helper and the same saved row the table
+    scores, so the supply and capacity figures draw the reference the coloured
+    cells use. Nothing is written. A cooling row, a hybrid switch point, a row
+    with neither field, or a lookup that fails gives None — the letter lines.
+    """
+    entry = entry or {}
+    if _entry_is_cooling(entry) or hybrid_switch_token(entry):
+        return None
+    if (_applied_field(entry.get('applied_load_kw'), positive=True) is None
+            and _applied_field(entry.get('applied_tsup_c')) is None):
+        return None
+    try:
+        sp = _period_stat_setpoints(entry, None, {})
+    except Exception as e:
+        print(f"Applied setpoints for the plot of {entry.get('file_name')}: {e}")
+        return None
+    return sp if (sp.get('applied') or {}).get('active') else None
+
+
+def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clock_spans, pct,
+                               applied_sp=None):
     """``(image or None, message or None)`` of the capacity mean check.
 
     Reference: Qset on a heating row, the building cooling load on a cooling
     row. Without a reference the trace and its mean are still drawn, with no
-    fill, and the message names why.
+    fill, and the message names why. ``applied_sp`` (``_plot_applied_setpoints``)
+    moves a heating row's reference to its applied load, as the table does; the
+    letter Qset is named in the same legend label.
     """
     cooling = _entry_is_cooling(entry)
     trace, label, reason = _capacity_trace(entry, df_full, file_name, start, end)
@@ -24378,10 +24734,20 @@ def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clo
             ref = _entry_cooling_load_kw(entry, hp_id=hp_id)
         message = None if ref else COOLING_LOAD_EMPTY_REASON
         ref_name = 'Cooling load'
+        ref_label = None
     else:
         ref, qset_reason = _deviations_qset_kw(entry, hp_id)
         message = None if ref else f'no Qset — {qset_reason}'
         ref_name = 'Qset'
+        ref_label = None
+        ap = (applied_sp or {}).get('applied') or {}
+        if ap.get('active') and ap.get('q_set'):
+            letter = str(applied_sp.get('letter') or '').strip() or 'letter'
+            letter_q = ref if ref else applied_sp.get('letter_q_set')
+            letter_txt = f'{letter_q:.2f} kW' if letter_q else 'none'
+            ref = float(ap['q_set'])
+            message = None
+            ref_label = f'Applied load ({ref:.3f} kW; {letter} letter load {letter_txt})'
     if not ref:
         ref = None
 
@@ -24393,7 +24759,7 @@ def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clo
     if ref is not None:
         lo, hi = ref * (1.0 - pct / 100.0), ref * (1.0 + pct / 100.0)
         ax.axhline(y=ref, color=CAPACITY_PLOT_COLOR, linestyle='--', linewidth=2,
-                   label=f'{ref_name} ({ref:.2f} kW)', alpha=0.7, zorder=2)
+                   label=ref_label or f'{ref_name} ({ref:.2f} kW)', alpha=0.7, zorder=2)
         ax.axhspan(lo, hi, color=CAPACITY_PLOT_COLOR, alpha=0.1,
                    label=f'mean band (±{pct:g} %)', zorder=0)
         ax.axhline(y=lo, color=CAPACITY_PLOT_COLOR, linestyle='--', linewidth=1, alpha=0.5)
@@ -24402,8 +24768,11 @@ def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clo
                label=f'Mean ({mean_q:.2f} kW)', alpha=0.8, zorder=2)
     ax.set_xlabel('Time Elapsed (s)', fontsize=12)
     ax.set_ylabel('Capacity (kW)', fontsize=12)
-    ax.set_title(_compact_plot_title('capacity_cooling' if cooling else 'capacity_heating',
-                                     pct=pct))
+    title = _compact_plot_title('capacity_cooling' if cooling else 'capacity_heating', pct=pct)
+    if ref_label:
+        # Applied row: the band is a share of the applied load, not of the letter Qset.
+        title = title.replace('of Qset', 'of the applied load')
+    ax.set_title(title)
     ax.legend(loc='best', fontsize=9)
     ax.grid(True, alpha=0.3)
     return _figure_to_base64(fig), message
@@ -24617,6 +24986,23 @@ def plot_deviation():
         elif 'T_supply' in cycle_data.columns:
             tsup_column = 'T_supply'
 
+        # Applied load / supply on the saved row: the same references the table
+        # colours with (_period_stat_setpoints). A raised or typed supply moves
+        # the line and band; a lower load keeps the letter supply. Read only.
+        applied_sp = _plot_applied_setpoints({**entry, 'file_name': file_name, 'hp_id': hp_id})
+        tsup_label = None
+        _ap = (applied_sp or {}).get('applied') or {}
+        if _ap.get('tsup_source') in ('typed', 'prefill') and _ap.get('tsup') is not None:
+            _letter = str(applied_sp.get('letter') or '').strip() or 'letter'
+            _lt = applied_sp.get('letter_tsup')
+            if _lt is None:
+                _lt = tsup_setpoint
+            tsup_setpoint = round(float(_ap['tsup']), 2)
+            tsup_label = (f'Applied supply ({tsup_setpoint:g}°C, '
+                          + ('typed' if _ap['tsup_source'] == 'typed' else 'raised for the applied load')
+                          + f'; {_letter} letter supply '
+                          + (f'{float(_lt):g}°C' if _lt is not None else 'none') + ')')
+
         if tsup_column and tsup_setpoint is not None:
             fig_tsup, ax_tsup = plt.subplots(figsize=PLOT_FIGSIZE)
             ax_tsup.plot(cycle_data['time_elapsed'], cycle_data[tsup_column],
@@ -24625,7 +25011,8 @@ def plot_deviation():
             _shade_guideline_clock_spans(ax_tsup, clock_spans)
             mean_tsup = float(cycle_data[tsup_column].mean())
             ax_tsup.axhline(y=tsup_setpoint, color='green', linestyle='--', linewidth=2,
-                            label=f'Tsup Setpoint ({tsup_setpoint}°C)', alpha=0.7, zorder=2)
+                            label=tsup_label or f'Tsup Setpoint ({tsup_setpoint}°C)',
+                            alpha=0.7, zorder=2)
             ax_tsup.axhline(y=mean_tsup, color='orange', linestyle='-', linewidth=2,
                             label=f'Mean Tsup ({mean_tsup:.2f}°C)', alpha=0.8, zorder=2)
             tsup_band = PERMISSIBLE_DEVIATIONS.get('Tsup', {}).get('value', 0.5)
@@ -24651,7 +25038,7 @@ def plot_deviation():
             img_capacity, capacity_message = _capacity_deviation_figure(
                 {**entry, 'file_name': file_name, 'hp_id': hp_id}, hp_id, file_name,
                 _series_for_entry_deviations(entry, cycle_data),
-                parent_start, parent_end, clock_spans, capacity_pct)
+                parent_start, parent_end, clock_spans, capacity_pct, applied_sp=applied_sp)
         except Exception as e:
             print(f"Capacity figure for {file_name}: {e}")
             img_capacity, capacity_message = None, f'the capacity figure could not be built: {e}'
@@ -27115,7 +27502,7 @@ def api_profiles_save():
                 data[key] = None
         # Heating flow type per application: volume, mass or empty (None). A
         # flow number needs its own column's type. The MT column is the single
-        # pdesign_kw / flow_type / flow_set_value / dp_set_bar (FLOW_TYPE_APP_KEYS
+        # pdesign_kw / flow_type / flow_set_value (FLOW_TYPE_APP_KEYS
         # and FLOW_SET_APP_KEYS map MT to them), so a flow_set_value needs
         # flow_type. Omitted keys stay as stored.
         for app_key, type_key in unit_config.FLOW_TYPE_APP_KEYS.items():
@@ -27133,7 +27520,7 @@ def api_profiles_save():
         # Water-to-water source flow type per application: volume, mass or empty
         # (None). A typed source flow number needs a type in its own column: the
         # sent type, else the stored one. The MT column is the single
-        # source_flow_type / source_flow_set_value / dp_source_set_bar
+        # source_flow_type / source_flow_set_value
         # (SOURCE_FLOW_TYPE_APP_KEYS and SOURCE_FLOW_APP_KEYS map MT to them).
         # Omitted keys stay as stored.
         stored_src = unit_config.get_profile(original_id or new_id) or {}
@@ -27233,17 +27620,12 @@ def api_profiles_save():
             if num is None or not np.isfinite(num):
                 return jsonify({'success': False, 'message': f'{key} must be a number in °C or empty'})
             data[key] = num
-        # Pressure-difference sets in bar, the unit of the stored columns
-        # Pressure difference (sink) and Pressure difference_source. Stored as
-        # typed, never scaled. A positive number is stored as a float; an empty
-        # field removes the key; zero, negative or text is refused. The source set
-        # belongs to a water-to-water profile only. The cooling sink set is typed
-        # only with a fixed or per_test cooling flow; variable or not set removes it.
-        # Retired keys are dropped by save_profile. This is never results.dpfix.
-        is_ww = str(data.get('unit_type') or '').strip() == 'water_water'
-        if 'cooling_flow_mode' in data and data.get('cooling_flow_mode') not in ('fixed', 'per_test'):
-            data[unit_config.DP_COOLING_SET_KEY] = ''
-            data[unit_config.DP_COOLING_HT_SET_KEY] = ''
+        # Pressure-difference sets are not profile fields any more: Table 4's
+        # ±10 % is read against each window's own mean |Δp|. A sent key is
+        # dropped here (save_profile drops it too); a value already in the file
+        # stays there and is ignored.
+        for key in unit_config.IGNORED_PRESSURE_SET_KEYS:
+            data.pop(key, None)
         # HT cooling keys: one that is empty here and empty (or absent) in the
         # stored profile is dropped, so saving an LT-only profile adds no HT key.
         # A stored HT value cleared in the form is still sent and cleared.
@@ -27252,40 +27634,12 @@ def api_profiles_save():
             if key in data and data[key] in (None, '') and stored.get(key) in (None, ''):
                 data.pop(key)
         # Source column type and flow sent empty (a box cleared while the source
-        # flow is fixed) are removed from the file, like the source pressure.
+        # flow is fixed) are removed from the file.
         for key in (tuple(unit_config.SOURCE_FLOW_TYPE_APP_KEYS.values())
                     + tuple(unit_config.SOURCE_FLOW_APP_KEYS.values())):
             if key in data and data[key] in (None, ''):
                 data.pop(key)
                 pump_clear.append(key)
-        source_dp_keys = ((unit_config.DP_SOURCE_SET_KEY,)
-                          + tuple(unit_config.DP_SOURCE_APP_KEYS.values()))
-        # DP_SET_KEY (dp_set_bar) is also the MT entry of DP_SET_APP_KEYS: each
-        # key is handled once. The form omits the heating sets while flow_mode
-        # is variable or not set, so a stored dp_set_bar survives then.
-        for key in dict.fromkeys((unit_config.DP_SET_KEY, unit_config.DP_COOLING_SET_KEY,
-                                  unit_config.DP_COOLING_HT_SET_KEY)
-                                 + source_dp_keys
-                                 + tuple(unit_config.DP_SET_APP_KEYS.values())):
-            if key not in data:
-                continue
-            if key in source_dp_keys and not is_ww:
-                data.pop(key)
-                continue
-            raw = data[key]
-            text = '' if raw is None else str(raw).strip()
-            if text == '':
-                data.pop(key)
-                pump_clear.append(key)
-                continue
-            try:
-                num = float(text)
-            except (TypeError, ValueError):
-                num = None
-            if num is None or not np.isfinite(num) or num <= 0:
-                return jsonify({'success': False,
-                                'message': f'{key} must be a positive pressure difference in bar or empty'})
-            data[key] = num
         # Retired MT heating keys (pdesign_mt_kw, flow_type_mt, flow_set_mt,
         # dp_set_mt_bar): never read, never accepted, removed from the file
         # when the stored profile has them.
@@ -27295,7 +27649,7 @@ def api_profiles_save():
                 pump_clear.append(key)
         # Retired MT source keys (source_flow_type_mt, source_flow_set_mt,
         # dp_source_mt_bar): the MT source is the single source_flow_type /
-        # source_flow_set_value / dp_source_set_bar. Never read, never accepted,
+        # source_flow_set_value. Never read, never accepted,
         # removed from the file when the stored profile has them.
         for key in unit_config.RETIRED_SOURCE_MT_KEYS:
             data.pop(key, None)

@@ -363,15 +363,16 @@ def resolve_climate_application(climate: Optional[str] = None,
 
 # --- Typed values per application ------------------------------------------
 # One profile is one unit. These keys hold a value typed for one application.
-# Heating (capacity, flow type, flow, pressure): an LT or HT row reads only its
-# own key, and an empty one means no setpoint for that check. An MT row, and a
-# row with no application, reads only the single keys pdesign_kw, flow_type,
-# flow_set_value and dp_set_bar (the profile form's MT inputs); the retired
-# pdesign_mt_kw / flow_type_mt / flow_set_mt / dp_set_mt_bar are never read.
-# The water-to-water source (flow type, flow, pressure) follows the same rule:
-# LT / HT read only their own keys; MT and no application read only the single
-# source_flow_type, source_flow_set_value and dp_source_set_bar. The retired
-# source_flow_type_mt / source_flow_set_mt / dp_source_mt_bar are never read.
+# Heating (capacity, flow type, flow): an LT or HT row reads only its own key,
+# and an empty one means no setpoint for that check. An MT row, and a row with
+# no application, reads only the single keys pdesign_kw, flow_type and
+# flow_set_value (the profile form's MT inputs); the retired pdesign_mt_kw /
+# flow_type_mt / flow_set_mt / dp_set_mt_bar are never read.
+# The water-to-water source (flow type, flow) follows the same rule: LT / HT
+# read only their own keys; MT and no application read only the single
+# source_flow_type and source_flow_set_value. The retired source_flow_type_mt /
+# source_flow_set_mt / dp_source_mt_bar are never read.
+# There is no pressure-difference set: see IGNORED_PRESSURE_SET_KEYS.
 # These resolvers derive nothing; a
 # flow computed from an application capacity is a separate, last fallback
 # (computed_heating_flow_set). A source flow is never computed.
@@ -379,11 +380,10 @@ def resolve_climate_application(climate: Optional[str] = None,
 PDESIGN_APP_KEYS = {'LT': 'pdesign_lt_kw', 'MT': 'pdesign_kw', 'HT': 'pdesign_ht_kw'}
 FLOW_SET_APP_KEYS = {'LT': 'flow_set_lt', 'MT': 'flow_set_value', 'HT': 'flow_set_ht'}
 FLOW_TYPE_APP_KEYS = {'LT': 'flow_type_lt', 'MT': 'flow_type', 'HT': 'flow_type_ht'}
-DP_SET_APP_KEYS = {'LT': 'dp_set_lt_bar', 'MT': 'dp_set_bar', 'HT': 'dp_set_ht_bar'}
 # The single heating keys: the MT column (and a row with no application). The
 # same keys as the MT entries above.
 HEATING_SINGLE_KEYS = {'pdesign': 'pdesign_kw', 'flow_type': 'flow_type',
-                       'flow_set': 'flow_set_value', 'dp_set': 'dp_set_bar'}
+                       'flow_set': 'flow_set_value'}
 # Retired MT heating keys: never read; the profile save route removes them.
 RETIRED_HEATING_MT_KEYS = ('pdesign_mt_kw', 'flow_type_mt', 'flow_set_mt', 'dp_set_mt_bar')
 HEATING_FLOW_TYPES = ('volume', 'mass')
@@ -391,23 +391,19 @@ SOURCE_FLOW_APP_KEYS = {'LT': 'source_flow_set_lt', 'MT': 'source_flow_set_value
                         'HT': 'source_flow_set_ht'}
 SOURCE_FLOW_TYPE_APP_KEYS = {'LT': 'source_flow_type_lt', 'MT': 'source_flow_type',
                              'HT': 'source_flow_type_ht'}
-DP_SOURCE_APP_KEYS = {'LT': 'dp_source_lt_bar', 'MT': 'dp_source_set_bar', 'HT': 'dp_source_ht_bar'}
 # The single source keys: the MT column (and a row with no application). The
 # same keys as the MT entries above; the profile form's MT source inputs.
-SOURCE_SINGLE_KEYS = {'flow_type': 'source_flow_type', 'flow_set': 'source_flow_set_value',
-                      'dp_set': 'dp_source_set_bar'}
+SOURCE_SINGLE_KEYS = {'flow_type': 'source_flow_type', 'flow_set': 'source_flow_set_value'}
 # Retired MT source keys: never read; the profile save route removes them.
 RETIRED_SOURCE_MT_KEYS = ('source_flow_type_mt', 'source_flow_set_mt', 'dp_source_mt_bar')
 # Air-to-water cooling is shown as two columns. LT is the fan-coil set
 # (ecodesign_cooling_fan_coil): pdesignc_kw, cooling_flow_type,
-# cooling_flow_set_value, dp_cooling_set_bar. HT is the 18 °C outlet set
-# (ecodesign_cooling_18): the four keys below, read only for a row on that set.
+# cooling_flow_set_value. HT is the 18 °C outlet set
+# (ecodesign_cooling_18): the three keys below, read only for a row on that set.
 # An empty HT key means no value: it never falls back to an LT key.
 COOLING_18_KEYS = ('pdesignc_18_kw', 'cooling_flow_set_18')
 COOLING_FLOW_TYPE_HT_KEY = 'cooling_flow_type_ht'
-DP_COOLING_HT_SET_KEY = 'dp_cooling_ht_bar'
-COOLING_HT_PROFILE_KEYS = ('pdesignc_18_kw', COOLING_FLOW_TYPE_HT_KEY,
-                           'cooling_flow_set_18', DP_COOLING_HT_SET_KEY)
+COOLING_HT_PROFILE_KEYS = ('pdesignc_18_kw', COOLING_FLOW_TYPE_HT_KEY, 'cooling_flow_set_18')
 APPLICATION_PROFILE_KEYS = (tuple(PDESIGN_APP_KEYS.values()) + tuple(FLOW_SET_APP_KEYS.values())
                             + tuple(SOURCE_FLOW_APP_KEYS.values()) + COOLING_18_KEYS)
 
@@ -1003,6 +999,9 @@ def save_profile(profile: Dict[str, Any], destination: str = 'local',
     for key in tuple(clear_keys or ()) + RETIRED_PROFILE_KEYS:
         existing.pop(key, None)
         to_save.pop(key, None)
+    # Never written; a value already in the file stays there and is ignored.
+    for key in IGNORED_PRESSURE_SET_KEYS:
+        to_save.pop(key, None)
     existing.update(to_save)
     _write_json(path, existing)
     reload_all()
@@ -1097,66 +1096,18 @@ def resolve_buh_cap(file_name: Optional[str],
     return None, 'missing'
 
 
-DP_SET_KEY = 'dp_set_bar'
-DP_COOLING_SET_KEY = 'dp_cooling_set_bar'
-DP_SOURCE_SET_KEY = 'dp_source_set_bar'
+# Pressure-difference sets are no longer profile fields. Table 4's ±10 % is each
+# sample's deviation from the mean |Δp| of the same window, so nothing reads
+# these keys and a save never writes them (save_profile drops them from what is
+# sent). A profile file that already holds one keeps it; it is ignored.
+IGNORED_PRESSURE_SET_KEYS = (
+    'dp_set_lt_bar', 'dp_set_bar', 'dp_set_ht_bar',
+    'dp_source_lt_bar', 'dp_source_set_bar', 'dp_source_ht_bar',
+    'dp_cooling_set_bar', 'dp_cooling_ht_bar',
+)
 # Profile keys that are no longer part of a profile. Saving removes them from the
 # stored JSON; nothing reads or converts their value.
 RETIRED_PROFILE_KEYS = ('dp_set_pa',)
-
-
-def resolve_dp_set_bar(profile: Optional[Dict[str, Any]],
-                       key: str = DP_SET_KEY) -> Optional[float]:
-    """Pressure-difference set in bar, or None when the profile has none.
-
-    ``dp_set_bar`` is the heating / hybrid sink set, ``dp_cooling_set_bar`` the
-    cooling sink set and ``dp_source_set_bar`` the water-to-water source set
-    (pass the key). All are bar, the unit of the stored sheet columns
-    ``Pressure difference`` and ``Pressure difference_source`` (import writes
-    kPa × 0.01). The number is used as typed: nothing is scaled. This is not
-    ``dpfix`` on a results row: that column is a yes/no flag and is never read
-    here.
-    """
-    if not profile:
-        return None
-    raw = profile.get(key)
-    if raw in (None, ''):
-        return None
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value) or value <= 0:
-        return None
-    return value
-
-
-def resolve_heating_dp_set_bar(profile: Optional[Dict[str, Any]],
-                               application: Optional[str]) -> Optional[float]:
-    """Heating sink pressure set in bar for the row's application, or None.
-
-    LT / HT: only ``dp_set_<app>_bar``; empty means no pressure check. MT and
-    no application: only ``dp_set_bar``. Read the same way as
-    ``resolve_dp_set_bar`` (positive bar, used as typed).
-    """
-    if not profile:
-        return None
-    app = heating_application(application)
-    return resolve_dp_set_bar(profile, DP_SET_APP_KEYS[app])
-
-
-def resolve_source_dp_set_bar(profile: Optional[Dict[str, Any]],
-                              application: Optional[str]) -> Optional[float]:
-    """Water-to-water source pressure set in bar for the row's application, or None.
-
-    LT / HT: only ``dp_source_<app>_bar``; empty means no source pressure check
-    (never ``dp_source_set_bar``). MT and no application: only
-    ``dp_source_set_bar`` (never the retired ``dp_source_mt_bar``).
-    """
-    if not profile:
-        return None
-    app = heating_application(application)
-    return resolve_dp_set_bar(profile, DP_SOURCE_APP_KEYS[app])
 
 
 # Reason prefix for an LT / HT row whose own box is empty: the caller must not
