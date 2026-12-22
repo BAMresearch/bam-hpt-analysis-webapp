@@ -1007,9 +1007,11 @@
                  : ((r.eval_q_set_kw !== null && r.eval_q_set_kw !== undefined) ? ' against Qset ' + num(r.eval_q_set_kw, 3) + ' kW' : ''));
             return gwValueVerdict(td, dv('mean_q_pct'), _gwMeta.parent_q_band, refH.q ? '% of the applied load' : '% of Qset', lead, whole);
           case 'qc':
-            lead = pre + 'Qc ' + num(v, 3) + ' kW against the building cooling load'
-              + ' (design cooling capacity × (tdb_set − 16) / (tdb_A − 16))';
-            return gwValueVerdict(td, dv('qc_dev_pct'), _gwMeta.parent_q_band, '% of the cooling load', lead, whole);
+            lead = pre + 'Qc ' + num(v, 3) + ' kW'
+              + (refH.qc ? ' against the ' + refH.qc
+                 : ' against the building cooling load (design cooling capacity × (tdb_set − 16) / (tdb_A − 16))');
+            return gwValueVerdict(td, dv('qc_dev_pct'), _gwMeta.parent_q_band,
+                                  refH.qc ? '% of the applied load' : '% of the cooling load', lead, whole);
           case 'volt':
             // Eval and Eval0 alike: the stored mean voltage % of the 230 V set
             // (eval_mean_volt_pct / eval0_mean_volt_pct) against Interval H's mean width.

@@ -915,31 +915,46 @@ def _non_default_cs(rowid_cs):
     return {rid: cid for rid, cid in (rowid_cs or {}).items() if cid and cid != default_cs}
 
 
+STAMP_PROFILE_COLUMNS = {'profile_id': 'TEXT', 'condition_set_id': 'TEXT', 'hp_id': 'INTEGER'}
+
+
+def _stamp_profile_row(cur, rowid, profile_id, forced_cs=None):
+    """The one stamp statement: profile_id, condition set and an empty hp_id.
+
+    ``forced_cs`` (a non-default set read from the file's ``duty``) is written as
+    is; otherwise only an empty condition set is filled with the default. Runs on
+    the caller's cursor, so the insert path can stamp inside its own transaction.
+    """
+    pid = (str(profile_id).strip() if profile_id not in (None, '') else '') or None
+    forced = forced_cs or None
+    cur.execute(
+        "UPDATE results SET profile_id = ?, "
+        "condition_set_id = CASE WHEN ? IS NOT NULL THEN ? "
+        "ELSE COALESCE(NULLIF(condition_set_id, ''), ?) END, "
+        "hp_id = CASE WHEN hp_id IS NULL OR TRIM(CAST(hp_id AS TEXT)) = '' THEN ? ELSE hp_id END "
+        "WHERE rowid = ?",
+        (pid, forced, forced, unit_config.get_default_condition_set_id(),
+         unit_config.hp_id_from_profile(pid) if pid else None, int(rowid)),
+    )
+
+
 def _stamp_profile_on_rowids(rowids, profile_id, condition_set_ids=None):
     """Write profile_id, condition set, and hp_id onto new results rows.
 
     ``condition_set_ids`` maps rowid → set id read from the file's ``duty``. A
     mapped id is written as is; other rows only fill an empty id with the default.
+    The insert path (``calculate_and_insert``) already wrote the same values
+    before the default clocks; this is the callers' final write of them.
     """
     if not rowids:
         return
-    pid = (str(profile_id).strip() if profile_id not in (None, '') else '') or None
-    ensure_results_columns({'profile_id': 'TEXT', 'condition_set_id': 'TEXT', 'hp_id': 'INTEGER'})
-    default_cs = unit_config.get_default_condition_set_id()
-    derived_hp_id = unit_config.hp_id_from_profile(pid) if pid else None
+    ensure_results_columns(STAMP_PROFILE_COLUMNS)
     explicit_cs = {int(k): v for k, v in (condition_set_ids or {}).items() if v}
     conn = get_db_connection()
     try:
+        cur = conn.cursor()
         for rid in rowids:
-            forced = explicit_cs.get(int(rid))
-            conn.execute(
-                "UPDATE results SET profile_id = ?, "
-                "condition_set_id = CASE WHEN ? IS NOT NULL THEN ? "
-                "ELSE COALESCE(NULLIF(condition_set_id, ''), ?) END, "
-                "hp_id = CASE WHEN hp_id IS NULL OR TRIM(CAST(hp_id AS TEXT)) = '' THEN ? ELSE hp_id END "
-                "WHERE rowid = ?",
-                (pid, forced, forced, default_cs, derived_hp_id, int(rid)),
-            )
+            _stamp_profile_row(cur, rid, profile_id, explicit_cs.get(int(rid)))
         conn.commit()
     finally:
         conn.close()
@@ -2826,7 +2841,14 @@ def _profile_sets_pump_arrangement(profile) -> bool:
                for side in ('indoor', 'source'))
 
 
-def calculate_and_insert(cursor, df_filtered, file_name, data_set, start_time, end_time, update_existing=False, old_start_time=None, old_end_time=None, notices_out=None, clocked_out=None, cycle_marking=None, profile_id=None):
+def calculate_and_insert(cursor, df_filtered, file_name, data_set, start_time, end_time, update_existing=False, old_start_time=None, old_end_time=None, notices_out=None, clocked_out=None, cycle_marking=None, profile_id=None, condition_set_id=None):
+    """Write (or recalculate) one parent row, its transition time and default clocks.
+
+    ``condition_set_id`` (with ``profile_id``) is what a **new** row is stamped
+    with before the default clocks are written, so the clock lengths come from
+    the row's real family (an air-to-water cooling file gets 60 / 35, not the
+    heating 60 / 70). ``None`` stamps nothing. A recalculate never stamps.
+    """
 
     try:
         rowid = None
@@ -2969,6 +2991,13 @@ def calculate_and_insert(cursor, df_filtered, file_name, data_set, start_time, e
                 ensure_results_columns(COOLING_CAPACITY_CORR_COLUMNS)
                 cursor.execute(cooling_corr_update, cooling_corr_values)
             write_optional_means(cursor, df_filtered, rowid)
+            # A new row carries its profile and condition set **before** the
+            # transition stamp reads it and before the default clocks take their
+            # lengths from it. Same statement the caller's final stamp runs, so
+            # both write the same values. A recalculate keeps its stored set.
+            stamped = False
+            if not update_existing and condition_set_id is not None:
+                stamped = _stamp_new_row_before_clocks(cursor, rowid, profile_id, condition_set_id)
             # Cycle Extract owns pelec_transition_time: stamp it here, on the one
             # path that writes a parent row, so Apply no longer depends on
             # dTreturn Insights for that number. The stamp itself writes times
@@ -2992,6 +3021,8 @@ def calculate_and_insert(cursor, df_filtered, file_name, data_set, start_time, e
                                                             trans_hint=trans_hint)
             except Exception as exc:
                 print(f"[pelec_transition] rowid={rowid}: not stored ({exc})")
+            if stamped and decision:
+                _refresh_stamp_in_decision_row(cursor, rowid, decision)
             # The same path also writes the **default** guideline
             # clocks, so D/H/eq/eval exist at Extract instead of only after
             # Edit clocks + Save. They are stamped 'guideline'/auto — Save is
@@ -3022,6 +3053,40 @@ def calculate_and_insert(cursor, df_filtered, file_name, data_set, start_time, e
         import traceback
         traceback.print_exc()
         raise
+
+def _stamp_new_row_before_clocks(cursor, rowid, profile_id, condition_set_id):
+    """Stamp a just-inserted row inside the insert transaction. True when written.
+
+    ``condition_set_id`` is the file's duty set; the default (heating) set is
+    not forced, it only fills an empty cell, exactly like the final stamp.
+    """
+    default_cs = unit_config.get_default_condition_set_id()
+    forced = condition_set_id if (condition_set_id and condition_set_id != default_cs) else None
+    try:
+        _stamp_profile_row(cursor, rowid, profile_id, forced)
+        return True
+    except sqlite3.OperationalError as exc:
+        # Columns missing on an old database: the caller's final stamp adds them.
+        print(f"[stamp] rowid={rowid}: profile / condition set not stamped before clocks ({exc})")
+        return False
+
+
+def _refresh_stamp_in_decision_row(cursor, rowid, decision):
+    """Put the stored profile_id / condition_set_id / hp_id into ``decision['row']``.
+
+    The clock step takes its lengths from that dict, not from the database.
+    """
+    rec = cursor.execute(
+        "SELECT profile_id, condition_set_id, hp_id FROM results WHERE rowid=?",
+        (rowid,)).fetchone()
+    if rec is None:
+        return
+    row = decision.get('row')
+    if not isinstance(row, dict):
+        row = {}
+        decision['row'] = row
+    row.update({k: rec[k] for k in STAMP_PROFILE_COLUMNS})
+
 
 @app.route('/test')
 def test():
@@ -3233,7 +3298,7 @@ def index():
     finally:
         conn.close()
 
-def process_new_data(file_name, data_set, start_time, end_time, update_existing=False, old_start_time=None, old_end_time=None, return_rowid: bool = False, notices_out=None, cycle_marking=None, exclude_end_sample=False, profile_id=None):
+def process_new_data(file_name, data_set, start_time, end_time, update_existing=False, old_start_time=None, old_end_time=None, return_rowid: bool = False, notices_out=None, cycle_marking=None, exclude_end_sample=False, profile_id=None, condition_set_id=None):
     """Process new data and update database if needed.
 
     If notices_out is a list, user-facing processing notes (mass-flow derivation,
@@ -3245,6 +3310,11 @@ def process_new_data(file_name, data_set, start_time, end_time, update_existing=
     there; the stored end stays ``end_time``.
     ``profile_id`` is the profile a new row is about to be stamped with; its pump
     fields choose the pump correction (a stored row's own profile_id wins).
+    A new row is also stamped with it, and with ``condition_set_id``, before its
+    default clocks are written. ``condition_set_id=None`` reads the file's
+    ``duty`` (``_plotdaten_file_condition_set``); a file with more than one duty,
+    or no readable duty, stamps only the default into an empty cell.
+    A recalculate (``update_existing``) stamps nothing.
     """
     print(f"=== PROCESS_NEW_DATA CALLED ===")
     print(f"Processing file: {file_name}, dataset: {data_set}, time range: {start_time}-{end_time}, update_existing={update_existing}")
@@ -3270,6 +3340,18 @@ def process_new_data(file_name, data_set, start_time, end_time, update_existing=
                 ensure_cycle_periods_table()
             except Exception as exc:
                 print(f"[guideline_clocks] cycle_periods table not ready ({exc})")
+            stamp_cs = None
+            if not update_existing:
+                # Same reason: the stamp columns must exist before the transaction.
+                try:
+                    ensure_results_columns(STAMP_PROFILE_COLUMNS)
+                except Exception as exc:
+                    print(f"[stamp] profile / condition set columns not ready ({exc})")
+                stamp_cs = condition_set_id
+                if stamp_cs is None:
+                    stamp_cs, _duty_err = _plotdaten_file_condition_set(file_name)
+                    if stamp_cs is None:
+                        stamp_cs = unit_config.get_default_condition_set_id()
             conn = get_db_connection()
             clocked = []
             try:
@@ -3281,7 +3363,7 @@ def process_new_data(file_name, data_set, start_time, end_time, update_existing=
                     update_existing=update_existing, old_start_time=old_start_time,
                     old_end_time=old_end_time, notices_out=local_notices,
                     clocked_out=clocked, cycle_marking=cycle_marking,
-                    profile_id=profile_id,
+                    profile_id=profile_id, condition_set_id=stamp_cs,
                 )
                 tagged = [_tag_notice_with_file(file_name, n) for n in local_notices]
                 if notices_out is not None:
@@ -3412,7 +3494,8 @@ def add_bulk_data():
                     continue
 
                 print(f"Processing new data for {file_name}, {data_set}")
-                rowid = process_new_data(file_name, data_set, start_time, end_time, return_rowid=True)
+                rowid = process_new_data(file_name, data_set, start_time, end_time, return_rowid=True,
+                                         condition_set_id=file_cs[file_name][0])
                 if rowid:
                     entries_added += 1
                     inserted_rowids.append(int(rowid))
@@ -3566,8 +3649,13 @@ def edit_entry():
             
             # Create new entry with new values
             start_ts = datetime.now()
+            # The old row's profile and condition set are copied back after the
+            # insert (preserve_row_metadata_after_key_change), so the new row's
+            # default clocks are written from those same values. An old row with
+            # no set gets the set from the new file's duty.
             success = process_new_data(new_file_name, new_data_set, new_start_time, new_end_time, update_existing=False,
-                                       profile_id=(old_row_snapshot or {}).get('profile_id'))
+                                       profile_id=(old_row_snapshot or {}).get('profile_id'),
+                                       condition_set_id=(old_row_snapshot or {}).get('condition_set_id'))
             duration_ms = int((datetime.now() - start_ts).total_seconds() * 1000)
             if success and old_row_snapshot:
                 preserve_row_metadata_after_key_change(
@@ -14768,11 +14856,31 @@ def compute_cooling_load(design_kw, tdb_set, tdb_a):
 
 
 def _entry_cooling_load_kw(entry, hp_id=None, test_condition=None):
+    """Cooling-capacity reference (kW) of a cooling row, or None.
+
+    The row's stored ``applied_load_kw`` when it is a finite number above 0 —
+    the load the lab ran, even when the profile has no design cooling capacity —
+    otherwise the letter load (``_entry_cooling_letter_load_kw``). Deviations,
+    the capacity plot and the Guideline Windows verdict follow this. Scatter's
+    synthetic entry carries no applied load, so it keeps the letter band.
+    None on a heating row.
+    """
+    entry = entry or {}
+    if not _entry_is_cooling(entry):
+        return None
+    applied = _applied_field(entry.get('applied_load_kw'), positive=True)
+    if applied is not None:
+        return applied
+    return _entry_cooling_letter_load_kw(entry, hp_id=hp_id, test_condition=test_condition)
+
+
+def _entry_cooling_letter_load_kw(entry, hp_id=None, test_condition=None):
     """Building cooling load (kW) at a cooling row's letter, or None.
 
     Design cooling capacity from the row's profile (``_entry_cooling_design``), the
     letter's cooling ``tdb_set`` (same value the dry-bulb score uses) and
-    letter A's ``tdb_set`` of that cooling set. None on a heating row.
+    letter A's ``tdb_set`` of that cooling set. None on a heating row. Ignores
+    any applied load, so hovers can name the letter load beside it.
     """
     entry = entry or {}
     if not _entry_is_cooling(entry):
@@ -16032,6 +16140,15 @@ def _guideline_eval_parent_sets(entry, cache=None) -> dict:
             out['tsup'] = _entry_cooling_setpoints(entry)[1]
         except Exception:
             out['tsup'] = None
+        # Applied load / outlet on a cooling letter row: the outlet reference of
+        # cooling_applied_setpoint_refs, and its hovers. ``applied`` stays None.
+        apc = sp.get('applied_cooling') or {}
+        out['applied_cooling'] = apc if apc.get('active') else None
+        if apc.get('active'):
+            if apc.get('tsup') is not None:
+                out['tsup'] = apc['tsup']
+            out['ref_hover'] = {q: _cooling_applied_ref_hover(apc, sp.get('letter'), q)
+                                for q in ('tsup', 'qc')}
         out['q_set'] = None
         out['q_reason'] = ('cooling row — the cooling capacity is compared with the building '
                            'load on Deviations, not this heating capacity')
@@ -16121,15 +16238,26 @@ def _guideline_eval_cooling_verdict(entry, means) -> dict:
         why = 'the sheet has no cooling capacity in the evaluation window'
         return {'qc_kw': (None, why), 'qc_dev': (None, why)}
     out = {'qc_kw': (qc, '')}
-    load = _guideline_num(_entry_cooling_load_kw(entry))
+    out['qc_dev'] = _guideline_cooling_qc_dev(qc, _entry_cooling_load_kw(entry))
+    return out
+
+
+def _guideline_cooling_qc_dev(qc, load):
+    """``(signed % of the cooling-load reference, reason)``. Pure.
+
+    ``load`` is ``_entry_cooling_load_kw`` of the row (the applied load when one
+    is stored, else the letter load). The scorer and the page-load rebuild both
+    use this, so a saved applied load moves the cell without a scoring run.
+    """
+    qc, load = _guideline_num(qc), _guideline_num(load)
     if load is None or load == 0:
         # The design capacity is read only inside the cooling-load formula, so the
         # hover names both ways that load can be missing instead of re-reading it.
-        out['qc_dev'] = (None, 'no cooling part load: the profile has no design cooling capacity, '
-                               'or the letter has no cooling dry-bulb set above 16 °C')
-    else:
-        out['qc_dev'] = (_guideline_num(100.0 * (qc - load) / load), '')
-    return out
+        return (None, 'no cooling part load: the profile has no design cooling capacity, '
+                      'or the letter has no cooling dry-bulb set above 16 °C')
+    if qc is None:
+        return (None, 'the sheet has no cooling capacity in the evaluation window')
+    return (_guideline_num(100.0 * (qc - load) / load), '')
 
 
 # ---------------------------------------------------------------------------
@@ -17821,6 +17949,7 @@ def _guideline_eval_q_pct_on_load(entry, row, cache=None) -> None:
     ``eval_q_set_kw`` is the Qset used, for the hover.
     """
     if _entry_is_cooling(entry):
+        _guideline_eval_cooling_on_load(entry, row, cache=cache)
         return
     try:
         sets = _guideline_eval_parent_sets(entry, cache=cache)
@@ -17863,6 +17992,46 @@ def _guideline_eval_q_pct_on_load(entry, row, cache=None) -> None:
             # Eval Q present but no Qset now: today's Qset reason. Eval Q missing:
             # the stored reason it already carries.
             reasons[reason_cell] = why
+
+
+def _guideline_eval_cooling_on_load(entry, row, cache=None) -> None:
+    """Rebuild a cooling row's Eval outlet and cooling-capacity cells on page load.
+
+    From the stored evaluation means only: ``eval_mean_tsup_k`` from
+    ``eval_tsup`` against today's outlet reference (the applied outlet on an
+    active row, else the letter), and ``eval_qc_dev_pct`` from ``eval_qc_kw``
+    against today's ``_entry_cooling_load_kw``. Same signed formulas and
+    reasons as the scorer. The stored means are not touched, no Plotdaten is
+    read and the cache version does not move. A reference that cannot be
+    resolved keeps what the scorer stored. Heating Q cells and every other
+    cell are left as they are.
+    """
+    try:
+        sets = _guideline_eval_parent_sets(entry, cache=cache)
+    except Exception:
+        sets = None
+    if sets is not None:
+        row['ref_hover'] = sets.get('ref_hover') or {}
+        row['applied_setpoint'] = bool((sets.get('applied_cooling') or {}).get('active'))
+        if row.get('eval_tsup') is not None:
+            dev, why = _guideline_eval_parent_devs({'tsup': row.get('eval_tsup')}, sets)['tsup']
+            row['eval_mean_tsup_k'] = dev
+            reasons = row.get('eval_parent_reasons')
+            if not isinstance(reasons, dict):
+                reasons = row['eval_parent_reasons'] = {}
+            reasons['tsup'] = '' if dev is not None else why
+    try:
+        load = _entry_cooling_load_kw(_entry_with_hp_id(entry or {}))
+    except Exception:
+        return  # unresolved: keep what the scorer stored
+    if row.get('eval_qc_kw') is None:
+        return  # no stored cooling capacity: the scorer's reason stays
+    pct, why = _guideline_cooling_qc_dev(row.get('eval_qc_kw'), load)
+    row['eval_qc_dev_pct'] = pct
+    reasons = row.get('eval_qc_reasons')
+    if not isinstance(reasons, dict):
+        reasons = row['eval_qc_reasons'] = {}
+    reasons['qc_dev'] = '' if pct is not None else why
 
 
 def _guideline_window_rows(rowids=None) -> dict:
@@ -18633,7 +18802,8 @@ def api_cycle_extract_apply():
                 rowid = process_new_data(fn, ds_eff, st_eff, et_eff, return_rowid=True,
                                          notices_out=cycle_notices, cycle_marking=cycle_marking,
                                          exclude_end_sample=exclude_end,
-                                         profile_id=batch_profile_id)
+                                         profile_id=batch_profile_id,
+                                         condition_set_id=file_cs[fn][0])
                 for n in cycle_notices:
                     if n not in notices:
                         notices.append(n)
@@ -18721,7 +18891,8 @@ def api_cycle_extract_add_manual():
             try:
                 cycle_notices = []
                 rowid = process_new_data(fn, ds, st, et, return_rowid=True, notices_out=cycle_notices,
-                                         profile_id=batch_profile_id)
+                                         profile_id=batch_profile_id,
+                                         condition_set_id=file_cs[fn][0])
                 for n in cycle_notices:
                     if n not in notices:
                         notices.append(n)
@@ -21205,8 +21376,34 @@ def deviations():
             # neither field is not touched. Bands are unchanged.
             stats['applied'] = None
             stats['applied_hover'] = {}
-            stats['applied_editable'] = not _entry_is_cooling(entry) and not hybrid_switch_token(entry)
-            if stats['applied_editable'] and (
+            _row_cooling = _entry_is_cooling(entry)
+            stats['applied_editable'] = not hybrid_switch_token(entry)
+            # Which editor the row gets: heating (load + supply), cooling (load +
+            # outlet, fan coil) or cooling_18 (load only; the outlet stays 18 °C).
+            stats['applied_kind'] = (
+                ('cooling_18' if unit_config.is_cooling_18_condition_set(entry.get('condition_set_id'))
+                 else 'cooling') if _row_cooling else 'heating')
+            if stats['applied_editable'] and _row_cooling and (
+                    _applied_field(entry.get('applied_load_kw'), positive=True) is not None
+                    or _applied_field(entry.get('applied_tsup_c')) is not None):
+                # Cooling letter row: only the outlet set, its deviation, the badge
+                # and the hovers move here. Qset and the heating capacity cells stay
+                # empty; the cooling-load cells come from _entry_cooling_load below.
+                try:
+                    _sp = _period_stat_setpoints(entry, conn, applied_cache)
+                except Exception as _ap_err:
+                    print(f"Applied setpoint lookup failed for rowid={entry.get('rowid')}: {_ap_err}")
+                    _sp = {}
+                _ap = _sp.get('applied_cooling') or {}
+                if _ap.get('active'):
+                    stats['applied'] = _ap
+                    stats['applied_hover'] = {
+                        q: _cooling_applied_ref_hover(_ap, _sp.get('letter'), q) for q in ('tsup', 'qc')}
+                    if _ap.get('tsup') is not None:
+                        stats['tsup_setpoint'] = round(_ap['tsup'], 3)
+                        stats['mean_tsup_deviation'] = (
+                            round(avg_t_supply - _ap['tsup'], 3) if avg_t_supply is not None else None)
+            elif stats['applied_editable'] and (
                     _applied_field(entry.get('applied_load_kw'), positive=True) is not None
                     or _applied_field(entry.get('applied_tsup_c')) is not None):
                 try:
@@ -21252,6 +21449,17 @@ def deviations():
             # cooling load at its letter (own keys; Qset above stays empty).
             stats.update(_entry_cooling_load(entry, hp_id=hp_id,
                                              test_condition=stats.get('test_condition')))
+            # Hover only: an applied load is the reference, and the letter load beside it.
+            stats['cooling_load_applied'] = bool(
+                _row_cooling and _applied_field(entry.get('applied_load_kw'), positive=True) is not None)
+            stats['cooling_letter_load_kw'] = None
+            if stats['cooling_load_applied']:
+                try:
+                    _lq = _entry_cooling_letter_load_kw(
+                        entry, hp_id=hp_id, test_condition=stats.get('test_condition'))
+                except Exception:
+                    _lq = None
+                stats['cooling_letter_load_kw'] = round(_lq, 3) if _lq is not None else None
 
             # Combine entry info with deviation stats
             # Start with a copy of all entry data to preserve all columns
@@ -21320,12 +21528,15 @@ def _applied_input(raw, name, positive=False, lo=None, hi=None):
 
 @app.route('/api/applied_setpoint', methods=['POST'])
 def api_applied_setpoint():
-    """Preview or save one row's applied load and supply.
+    """Preview or save one row's applied load and supply (heating) or outlet (cooling).
 
     Body: ``rowid``, ``applied_load_kw``, ``applied_tsup_c`` (empty = none) and
     ``save`` (false = preview only, nothing written). Answers with the references
-    ``_period_stat_setpoints`` gives the row with those values, so the editor
-    shows the same numbers the three pages colour against.
+    ``_period_stat_setpoints`` gives a heating row with those values, or
+    ``_entry_cooling_applied_setpoints`` a cooling letter row, so the editor
+    shows the same numbers the pages colour against. ``kind`` is ``heating``,
+    ``cooling`` or ``cooling_18``; on the 18 °C set ``applied_tsup_c`` is stored
+    as NULL whatever was sent. A hybrid switch point is refused.
     """
     payload = request.get_json(silent=True) or {}
     rowid = safe_int(payload.get('rowid'))
@@ -21334,7 +21545,7 @@ def api_applied_setpoint():
     load, err = _applied_input(payload.get('applied_load_kw'), 'Applied load (kW)', positive=True)
     if err:
         return jsonify({'success': False, 'message': err})
-    tsup, err = _applied_input(payload.get('applied_tsup_c'), 'Supply (°C)', lo=0.0, hi=100.0)
+    tsup, err = _applied_input(payload.get('applied_tsup_c'), 'Supply / outlet (°C)', lo=0.0, hi=100.0)
     if err:
         return jsonify({'success': False, 'message': err})
     save = bool(payload.get('save'))
@@ -21346,18 +21557,30 @@ def api_applied_setpoint():
         if row is None:
             return jsonify({'success': False, 'message': f'row {rowid} not found'})
         entry = _entry_with_hp_id(dict(row))
-        if _entry_is_cooling(entry) or hybrid_switch_token(entry):
+        if hybrid_switch_token(entry):
             return jsonify({'success': False, 'message': (
-                'cooling rows and hybrid switch points keep their own references — '
-                'an applied load is for heating letters')})
-        entry['applied_load_kw'], entry['applied_tsup_c'] = load, tsup
-        sp = _period_stat_setpoints(entry, conn)
-        ap = sp.get('applied')
-        if ap is None:
-            preview = _entry_applied_setpoints(
-                entry, dict(sp), sp.get('pdesign_kw'), sp.get('db'),
-                file_name=entry.get('file_name'), hp_id=entry.get('hp_id'), preview=True)
-            ap = preview.get('applied_preview') or {}
+                'hybrid switch points keep their own references — '
+                'an applied load is for heating and cooling letters')})
+        cooling_ap = None
+        if _entry_is_cooling(entry):
+            # Cooling letter row: the same helper the table, Guideline Windows and
+            # the plots read. The 18 °C set stores no outlet, whatever was sent.
+            if unit_config.is_cooling_18_condition_set(entry.get('condition_set_id')):
+                tsup = None
+            entry['applied_load_kw'], entry['applied_tsup_c'] = load, tsup
+            cooling_ap = _entry_cooling_applied_setpoints(entry, hp_id=entry.get('hp_id'))
+            tc = entry.get('dev_test_condition') or entry.get('test_cond')
+            cooling_letter = (unit_config.condition_letter(tc)
+                              if tc not in (None, '', 'None') else None)
+        else:
+            entry['applied_load_kw'], entry['applied_tsup_c'] = load, tsup
+            sp = _period_stat_setpoints(entry, conn)
+            ap = sp.get('applied')
+            if ap is None:
+                preview = _entry_applied_setpoints(
+                    entry, dict(sp), sp.get('pdesign_kw'), sp.get('db'),
+                    file_name=entry.get('file_name'), hp_id=entry.get('hp_id'), preview=True)
+                ap = preview.get('applied_preview') or {}
         if save:
             conn.execute('UPDATE results SET applied_load_kw = ?, applied_tsup_c = ? WHERE rowid = ?',
                          (load, tsup, rowid))
@@ -21369,10 +21592,39 @@ def api_applied_setpoint():
         v = _guideline_num(v)
         return None if v is None else round(v, n)
 
+    if cooling_ap is not None:
+        # ``kind`` tells the editor a cooling row (fan coil: load + outlet) from
+        # the 18 °C set (load only). Every number shown comes from here.
+        return jsonify({
+            'success': True,
+            'saved': save,
+            'rowid': rowid,
+            'kind': 'cooling_18' if cooling_ap.get('is_18') else 'cooling',
+            'letter': cooling_letter,
+            'active': bool(cooling_ap.get('active')),
+            'variable_flow': bool(cooling_ap.get('variable_flow')),
+            'design_qc_kw': _r(cooling_ap.get('design_qc_kw'), 3),
+            'plc_letter': _r(cooling_ap.get('plc_letter'), 4),
+            'plc_applied': _r(cooling_ap.get('plc_applied'), 4),
+            'qc_set': _r(cooling_ap.get('qc_set'), 3),
+            'letter_qc_set': _r(cooling_ap.get('letter_qc_set'), 3),
+            'tsup_prefill': _r(cooling_ap.get('tsup_prefill'), 2),
+            'tsup': _r(cooling_ap.get('tsup'), 2),
+            'tsup_source': cooling_ap.get('tsup_source'),
+            'prefill_rule': cooling_ap.get('prefill_rule'),
+            'tsup_note': cooling_ap.get('tsup_note') or '',
+            'letter_tsup': _r(cooling_ap.get('letter_tsup'), 2),
+            'applied_load_kw': load,
+            'applied_tsup_c': tsup,
+            'hover': {q: _cooling_applied_ref_hover(cooling_ap, cooling_letter, q)
+                      for q in ('tsup', 'qc')},
+        })
+
     return jsonify({
         'success': True,
         'saved': save,
         'rowid': rowid,
+        'kind': 'heating',
         'letter': sp.get('letter'),
         'active': bool(ap.get('active')),
         'variable_flow': bool(sp.get('variable_flow')),
@@ -21627,8 +21879,17 @@ def _period_stat_colour_bands(interval_cfg=None, parent_cfg=None) -> dict:
 #   applied_load_kw  empty = the letter. The capacity reference.
 #   applied_tsup_c   empty = the prefill below. A number replaces the prefill.
 # Only the references move; the bands stay ±5 % / ±0.5 K. Outdoor dry-bulb,
-# wet-bulb and the fixed design flow stay on the letter. Cooling rows and hybrid
-# switch points keep their own references and ignore both fields.
+# wet-bulb and the fixed design flow stay on the letter. Hybrid switch points
+# keep their own references and ignore both fields.
+#
+# Cooling letter rows use the same two fields with their own rule
+# (``cooling_applied_setpoint_refs``), never the heating one: the applied load is
+# the cooling-capacity reference, and on the fan-coil set a load above the
+# letter load lowers the water outlet by ΔP / (m · cp) at the row's cooling flow
+# set (variable flow: ΔPLR × 5 K). The 18 °C set keeps 18 °C and ignores
+# ``applied_tsup_c``. A minimum-capacity run at letter A's temperatures stays
+# letter A. The cooling references live in ``applied_cooling`` and the
+# ``qc_set`` keys, never in the heating ``applied`` / ``q_set`` fields.
 # ---------------------------------------------------------------------------
 APPLIED_SETPOINT_COLUMNS = {'applied_load_kw': 'REAL', 'applied_tsup_c': 'REAL'}
 # Room air the log-mean water temperature is taken against, °C.
@@ -21774,6 +22035,184 @@ def _applied_ref_hover(setpoints, quantity) -> str:
         plc = ap.get('plc_applied')
         lq_txt = ('%.2f kW' % lq) if lq is not None else 'none'
         return ('%s: capacity reference applied load %.2f kW%s; %s Qset %s'
+                % (APPLIED_SETPOINT_MARK, q,
+                   (' (part load %.3f)' % plc) if plc is not None else '', letter, lq_txt))
+    return ''
+
+
+# Why a cooling row's outlet reference stayed on the letter (or that it is the
+# 18 °C set), by ``prefill_rule``. One text for hovers and the row editor.
+COOLING_APPLIED_TSUP_NOTES = {
+    'letter': 'no applied load — letter outlet',
+    'lower_load': 'applied load at or below the letter cooling load — letter outlet kept',
+    'letter_no_design': ('no design cooling capacity on the profile, so no letter cooling '
+                         'load — letter outlet kept'),
+    'letter_no_flow': ('no cooling flow set on the profile — letter outlet kept; type the '
+                       'outlet if the lab lowered it'),
+    'set_18': '18 °C set — the outlet stays at 18 °C at any load',
+}
+
+
+def cooling_applied_setpoint_refs(letter_tsup, letter_qc_kw, design_qc_kw,
+                                  applied_load_kw=None, applied_tsup_c=None,
+                                  flow_type=None, flow_set_value=None, variable_flow=False,
+                                  is_18=False) -> dict:
+    """The outlet and cooling-capacity references of one cooling letter row. Pure.
+
+    Capacity: the applied load when it is a number above 0, else the letter load
+    ``letter_qc_kw``. Outlet on the 18 °C set (``is_18``): always the letter
+    outlet; ``applied_tsup_c`` is ignored. Outlet on the fan-coil set, first
+    match wins: a typed ``applied_tsup_c``; no applied load → letter; no letter
+    load → letter; applied ≤ letter load → letter; fixed flow → letter −
+    ΔP × 1000 / (m · cp); variable flow → letter − ΔPLR × 5 K; no flow set →
+    letter. ``flow_type`` / ``flow_set_value`` is the row's cooling flow set
+    (mass kg/s, volume m³/h), never the measured mean flow. A calculated outlet
+    is rounded to 2 decimals and never lies above the letter outlet.
+
+    Same key names as ``applied_setpoint_refs`` where they mean the same;
+    ``q_set`` stays None and the cooling reference is ``qc_set`` /
+    ``letter_qc_set``.
+    """
+    load = _applied_field(applied_load_kw, positive=True)
+    typed = None if is_18 else _applied_field(applied_tsup_c)
+    t_letter = _guideline_num(letter_tsup)
+    q_letter = _applied_field(letter_qc_kw, positive=True)
+    design = _applied_field(design_qc_kw, positive=True)
+
+    plc_letter = (q_letter / design) if (q_letter is not None and design is not None) else None
+    plc_applied = (load / design) if (load is not None and design is not None) else None
+
+    mass_flow = None
+    fv = _applied_field(flow_set_value, positive=True)
+    if not variable_flow and fv is not None:
+        if flow_type == 'mass':
+            mass_flow = fv
+        elif flow_type == 'volume':
+            mass_flow = fv / 3600.0 * WATER_DENSITY_DEFAULT
+
+    prefill, prefill_rule = t_letter, 'letter'
+    if is_18:
+        prefill_rule = 'set_18'
+    elif load is not None and t_letter is not None:
+        if q_letter is None:
+            prefill_rule = 'letter_no_design'
+        elif load <= q_letter:
+            prefill_rule = 'lower_load'
+        elif variable_flow:
+            if plc_applied is None or plc_letter is None:
+                prefill_rule = 'letter_no_design'
+            else:
+                shift = (plc_applied - plc_letter) * unit_config.COOLING_FLOW_CALC_DELTA_T_K
+                prefill = round(min(t_letter, t_letter - shift), 2)
+                prefill_rule = 'lowered_variable'
+        elif mass_flow is None:
+            prefill_rule = 'letter_no_flow'
+        else:
+            shift = (load - q_letter) * 1000.0 / (mass_flow * unit_config.FLOW_CALC_CP_J_PER_KG_K)
+            prefill = round(min(t_letter, t_letter - shift), 2)
+            prefill_rule = 'lowered_flow'
+
+    if typed is not None:
+        tsup, tsup_source = typed, 'typed'
+    elif prefill_rule in ('lowered_flow', 'lowered_variable'):
+        tsup, tsup_source = prefill, 'prefill'
+    else:
+        tsup, tsup_source = t_letter, 'letter'
+
+    return {
+        'cooling': True, 'is_18': bool(is_18),
+        'active': load is not None or typed is not None,
+        'load_kw': load, 'tsup_typed': typed,
+        'design_qc_kw': design,
+        'plc_letter': plc_letter, 'plc_applied': plc_applied,
+        'tsup_prefill': prefill, 'prefill_rule': prefill_rule,
+        'tsup_note': COOLING_APPLIED_TSUP_NOTES.get(prefill_rule, ''),
+        'tsup': tsup, 'tsup_source': tsup_source,
+        'letter_tsup': t_letter,
+        'flow_type': flow_type if mass_flow is not None else None,
+        'flow_set': fv if mass_flow is not None else None,
+        'mass_flow_kg_s': mass_flow, 'variable_flow': bool(variable_flow),
+        'q_set': None,
+        'qc_set': load if load is not None else q_letter,
+        'letter_qc_set': q_letter,
+    }
+
+
+def _entry_cooling_applied_setpoints(entry, hp_id=None, test_condition=None) -> dict:
+    """``cooling_applied_setpoint_refs`` of a cooling row, from its letter and profile.
+
+    Letter outlet from the cooling set, letter load from
+    ``_entry_cooling_letter_load_kw``, design cooling capacity as letter A's load
+    of the same set, and the flow set from ``_entry_cooling_flow_set_ex``
+    (typed cooling flow, else the computed mass flow; variable or not set).
+    The answer is complete even when the row has no applied field, so the row
+    editor can show the letter values. Nothing is written.
+    """
+    entry = entry or {}
+    tc = test_condition
+    if tc is None or str(tc).strip() == '':
+        tc = entry.get('dev_test_condition') or entry.get('test_cond')
+
+    def _safe(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            return None
+
+    letter_tsup = (_safe(_entry_cooling_setpoints, entry, tc) or (None, None))[1]
+    letter_qc = _safe(_entry_cooling_letter_load_kw, entry, hp_id=hp_id, test_condition=tc)
+    # The design cooling capacity is letter A's load of the same set (100 %), so it
+    # comes through the one cooling-load formula instead of a second profile read.
+    design = _safe(_entry_cooling_letter_load_kw, entry, hp_id=hp_id, test_condition='A')
+    flow = _safe(_entry_cooling_flow_set_ex, entry, hp_id=hp_id) or (
+        None, None, COOLING_FLOW_NOT_SET, False)
+    return cooling_applied_setpoint_refs(
+        letter_tsup, letter_qc, design,
+        entry.get('applied_load_kw'), entry.get('applied_tsup_c'),
+        flow_type=flow[0], flow_set_value=flow[1],
+        variable_flow=flow[2] == COOLING_FLOW_VARIABLE,
+        is_18=unit_config.is_cooling_18_condition_set(entry.get('condition_set_id')))
+
+
+def _cooling_applied_ref_hover(ap, letter, quantity) -> str:
+    """Hover naming a cooling row's applied reference and the letter value, or ``''``.
+
+    ``ap`` is ``cooling_applied_setpoint_refs``'s answer; ``quantity`` is
+    ``tsup`` (water outlet) or ``qc`` (cooling-capacity reference). Empty unless
+    the row is active.
+    """
+    ap = ap or {}
+    if not ap.get('active'):
+        return ''
+    letter = str(letter or '').strip() or 'letter'
+    if quantity == 'tsup':
+        t, lt = ap.get('tsup'), ap.get('letter_tsup')
+        if t is None:
+            return ''
+        rule = ap.get('prefill_rule')
+        if ap.get('tsup_source') == 'typed':
+            how = 'typed on the row'
+        elif rule == 'lowered_flow':
+            how = ('lowered for the applied load %.3f kW above the letter load %.3f kW '
+                   'at the cooling flow set %.3f kg/s'
+                   % (ap['load_kw'], ap['letter_qc_set'], ap['mass_flow_kg_s']))
+        elif rule == 'lowered_variable':
+            how = ('lowered from the applied part load %.3f above the letter %.3f, '
+                   'variable flow, %g K spread'
+                   % (ap['plc_applied'], ap['plc_letter'],
+                      unit_config.COOLING_FLOW_CALC_DELTA_T_K))
+        else:
+            how = ap.get('tsup_note') or 'letter outlet'
+        lt_txt = ('%g °C' % lt) if lt is not None else 'none'
+        return ('%s: outlet reference %.2f °C (%s); %s letter outlet %s'
+                % (APPLIED_SETPOINT_MARK, t, how, letter, lt_txt))
+    if quantity == 'qc':
+        q, lq = ap.get('load_kw'), ap.get('letter_qc_set')
+        if q is None:
+            return ''
+        plc = ap.get('plc_applied')
+        lq_txt = ('%.2f kW' % lq) if lq is not None else 'none (no design cooling capacity)'
+        return ('%s: cooling-load reference applied load %.2f kW%s; %s letter cooling load %s'
                 % (APPLIED_SETPOINT_MARK, q,
                    (' (part load %.3f)' % plc) if plc is not None else '', letter, lq_txt))
     return ''
@@ -21944,7 +22383,15 @@ def _period_stat_setpoints(entry, conn=None, cache=None) -> dict:
     # letters only: a cooling row and a switch point keep their own references.
     out['letter'] = unit_config.condition_letter(tc) if tc not in (None, 'None') else None
     out['pdesign_kw'] = pdesign
-    out['applied_editable'] = not cooling and switch is None
+    out['applied_editable'] = switch is None
+    # Cooling letter row: its applied load / outlet go in their own key. ``applied``
+    # and ``tsup`` stay None, so Period Statistics shows no applied supply or
+    # heating capacity on a cooling row (its colours and hovers do not change).
+    out['applied_cooling'] = None
+    if cooling and switch is None:
+        _apc = _safe(_entry_cooling_applied_setpoints, entry, hp_id=hp_id, test_condition=tc)
+        if _apc and _apc.get('active'):
+            out['applied_cooling'] = _apc
     if cooling or switch is not None:
         out['letter_tsup'], out['letter_tmean'] = out.get('tsup'), out.get('tmean')
         out['letter_q_set'], out['applied'] = out.get('q_set'), None
@@ -24693,15 +25140,17 @@ def _capacity_trace(entry, df_full, file_name, start, end):
 
 
 def _plot_applied_setpoints(entry):
-    """``_period_stat_setpoints`` of a heating row with an applied load or supply, else None.
+    """``_period_stat_setpoints`` of a row with an applied load or supply, else None.
 
     Deviations Plot only: the same helper and the same saved row the table
     scores, so the supply and capacity figures draw the reference the coloured
-    cells use. Nothing is written. A cooling row, a hybrid switch point, a row
-    with neither field, or a lookup that fails gives None — the letter lines.
+    cells use. Nothing is written. A heating row's references are in
+    ``applied``, a cooling letter row's in ``applied_cooling``. A hybrid switch
+    point, a row with neither field, or a lookup that fails gives None — the
+    letter lines.
     """
     entry = entry or {}
-    if _entry_is_cooling(entry) or hybrid_switch_token(entry):
+    if hybrid_switch_token(entry):
         return None
     if (_applied_field(entry.get('applied_load_kw'), positive=True) is None
             and _applied_field(entry.get('applied_tsup_c')) is None):
@@ -24711,7 +25160,8 @@ def _plot_applied_setpoints(entry):
     except Exception as e:
         print(f"Applied setpoints for the plot of {entry.get('file_name')}: {e}")
         return None
-    return sp if (sp.get('applied') or {}).get('active') else None
+    key = 'applied_cooling' if _entry_is_cooling(entry) else 'applied'
+    return sp if (sp.get(key) or {}).get('active') else None
 
 
 def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clock_spans, pct,
@@ -24735,6 +25185,15 @@ def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clo
         message = None if ref else COOLING_LOAD_EMPTY_REASON
         ref_name = 'Cooling load'
         ref_label = None
+        apc = (applied_sp or {}).get('applied_cooling') or {}
+        if ref and apc.get('active') and apc.get('load_kw'):
+            # Applied load on a cooling row: the reference is that load (as in the
+            # table); the legend names the letter cooling load beside it.
+            letter = str(applied_sp.get('letter') or '').strip() or 'letter'
+            letter_q = apc.get('letter_qc_set')
+            letter_txt = f'{letter_q:.2f} kW' if letter_q else 'none'
+            ref = float(apc['load_kw'])
+            ref_label = f'Applied load ({ref:.3f} kW; {letter} letter cooling load {letter_txt})'
     else:
         ref, qset_reason = _deviations_qset_kw(entry, hp_id)
         message = None if ref else f'no Qset — {qset_reason}'
@@ -24770,8 +25229,10 @@ def _capacity_deviation_figure(entry, hp_id, file_name, df_full, start, end, clo
     ax.set_ylabel('Capacity (kW)', fontsize=12)
     title = _compact_plot_title('capacity_cooling' if cooling else 'capacity_heating', pct=pct)
     if ref_label:
-        # Applied row: the band is a share of the applied load, not of the letter Qset.
-        title = title.replace('of Qset', 'of the applied load')
+        # Applied row: the band is a share of the applied load, not of the letter
+        # Qset or the letter cooling load.
+        title = (title.replace('of Qset', 'of the applied load')
+                 .replace('of cooling load', 'of the applied load'))
     ax.set_title(title)
     ax.legend(loc='best', fontsize=9)
     ax.grid(True, alpha=0.3)
@@ -24991,16 +25452,20 @@ def plot_deviation():
         # the line and band; a lower load keeps the letter supply. Read only.
         applied_sp = _plot_applied_setpoints({**entry, 'file_name': file_name, 'hp_id': hp_id})
         tsup_label = None
-        _ap = (applied_sp or {}).get('applied') or {}
+        _ap = (applied_sp or {}).get('applied_cooling' if cooling else 'applied') or {}
         if _ap.get('tsup_source') in ('typed', 'prefill') and _ap.get('tsup') is not None:
+            # Cooling: the water outlet, lowered for an applied load above the
+            # letter load (never raised); the letter outlet is named in the legend.
             _letter = str(applied_sp.get('letter') or '').strip() or 'letter'
-            _lt = applied_sp.get('letter_tsup')
+            _lt = _ap.get('letter_tsup') if cooling else applied_sp.get('letter_tsup')
             if _lt is None:
                 _lt = tsup_setpoint
             tsup_setpoint = round(float(_ap['tsup']), 2)
-            tsup_label = (f'Applied supply ({tsup_setpoint:g}°C, '
-                          + ('typed' if _ap['tsup_source'] == 'typed' else 'raised for the applied load')
-                          + f'; {_letter} letter supply '
+            _word = 'outlet' if cooling else 'supply'
+            _how = ('lowered for the applied load' if cooling else 'raised for the applied load')
+            tsup_label = (f'Applied {_word} ({tsup_setpoint:g}°C, '
+                          + ('typed' if _ap['tsup_source'] == 'typed' else _how)
+                          + f'; {_letter} letter {_word} '
                           + (f'{float(_lt):g}°C' if _lt is not None else 'none') + ')')
 
         if tsup_column and tsup_setpoint is not None:
