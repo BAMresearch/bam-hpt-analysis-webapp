@@ -2,7 +2,7 @@
 
 Local analysis tool for **HPT T4.2** round-robin test data: import lab workbooks, review cycles, compute mean values and permissible deviations, generate scatter plots, and export summary tables.
 
-**Release scope (v0.1):** air-to-water templates only. One shared codebase serves BAM and HPT workflows; this release is configured for HPT placeholders and the `hpt_aw_rev1` import map.
+**Scope:** heating templates for air-to-water, water-to-water and hybrid units, and the air-to-water cooling template. Water-to-water cooling is not imported. One shared codebase serves BAM and HPT workflows; it is configured for HPT placeholders and the import maps in `import_tools/maps/`.
 
 ---
 

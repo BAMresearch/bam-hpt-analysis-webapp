@@ -4,7 +4,7 @@
 **Date:** 2026-09-03
 **Status:** Draft for T4.2 circulation (v0.1)
 **Audience:** T4.2 analysts and validators
-**Scope of this release:** air-to-water templates only (import map `hpt_aw_rev1`); HPT unit profiles are placeholders until real unit data is confirmed.
+**Scope:** heating templates for air-to-water, water-to-water and hybrid units, and the air-to-water cooling template (§4); HPT unit profiles are placeholders until real unit data is confirmed.
 
 **Start here for a single analysis:** [`ANALYST_QUICK_GUIDE.md`](ANALYST_QUICK_GUIDE.md). That guide is the short "one analysis, start to finish" path. **This document is the full operational reference** — configuration, import detail, profile assignment, export and troubleshooting.
 
@@ -437,7 +437,7 @@ There are currently **no formal pass/fail flags** in the export — the pass/fai
 
 1. **Fixed-flow checks skip variable-flow tests.** Profile `flow_mode` (or per-entry `flow_config` when the profile is `per_test`) decides. Variable-flow rows show n/a for flow %; they are judged on Tmean / Tsup.
 2. **No pass/fail flags in the export.** The columns exist but stay empty; they will be filled when the acceptance rules are agreed.
-3. **Hybrid and water-to-water import maps are not available yet** — they await the REV1 templates (§4). Water-to-water *profiles* already skip outdoor-air deviation checks, so the analysis side is ready before the import side.
+3. **Water-to-water cooling is not imported.** Import maps are available for air-to-water, water-to-water and hybrid heating and for air-to-water cooling (§4). Water-to-water profiles skip the outdoor-air deviation checks.
 4. **Cycle auto-detection is optional.** Manual cycle definition is the supported path today.
 5. **HPT unit profiles are placeholders.** Design capacity, flow set and backup-heater cap must be replaced with confirmed unit data before results are used for validation.
 6. **No assembled per-test report.** Use the analysis pages plus the summary export; a per-test draft report is planned for a later release.

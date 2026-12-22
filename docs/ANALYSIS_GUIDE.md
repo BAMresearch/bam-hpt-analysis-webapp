@@ -401,7 +401,7 @@ Interval individual and mean half-widths, and ΔCOP, live in `flask_app/config/i
 5. **A missing or inapplicable quantity** is **N/A**, not 0 %.
 6. **`gas_input`** is declared in `checks.json` for hybrids; it is not yet a deviation column.
 7. **Qset indoor / design temperatures** are still code constants (16 °C / −10 °C MT), not the nested condition-set `tdesignh`.
-8. Hybrid / water-to-water **import maps** are still waiting on the REV1 templates. Analysis of a water-to-water *profile* (skip instantaneous DB/WB; mean DB still renders, mean WB does not) is implemented; importing a water-to-water workbook is not (the importer still requires the full `average_columns` set, §2).
+8. **Water-to-water cooling** is not imported. Import maps for hybrid and water-to-water heating workbooks are available, and a water-to-water sheet needs no outdoor air (§2). A water-to-water *profile* skips instantaneous DB/WB; mean DB still renders, mean WB does not.
 
 ---
 
@@ -412,7 +412,7 @@ Interval individual and mean half-widths, and ΔCOP, live in `flask_app/config/i
 - [ ] Whether instantaneous % (especially Tsup) is an acceptance criterion on full cycles vs H/eq/eval; Guideline Windows has no Tsup %
 - [ ] Pass/fail export flags and their thresholds — planned when the acceptance rules are agreed
 - [ ] RH→WB conversion rules, if they are needed
-- [ ] Multi-sheet template mapping for hybrid and water-to-water units
+- [x] Multi-sheet template mapping for hybrid and water-to-water units — available for the heating templates
 - [ ] Whether the final consortium Analysis Guide is this document or a separate deliverable that cites it
 
 Operational instructions are in [`USER_GUIDE.md`](USER_GUIDE.md); analyst orientation is [`ANALYST_QUICK_GUIDE.md`](ANALYST_QUICK_GUIDE.md).
